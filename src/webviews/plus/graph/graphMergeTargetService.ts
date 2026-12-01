@@ -1,6 +1,5 @@
 import type { MergeTargetsChangeEvent } from '@gitlens/git/cache.js';
 import type { GitBranch } from '@gitlens/git/models/branch.js';
-import type { PullRequest } from '@gitlens/git/models/pullRequest.js';
 import { isCancellationError } from '@gitlens/utils/cancellation.js';
 import type { Deferrable } from '@gitlens/utils/debounce.js';
 import { debounce } from '@gitlens/utils/debounce.js';
@@ -9,11 +8,14 @@ import { pauseOnCancelOrTimeout } from '@gitlens/utils/promise.js';
 import type { Container } from '../../../container.js';
 import type { GlRepository, RepositoryChangeEvent } from '../../../git/models/repository.js';
 import {
+	getBranchMergeTargetStatusInfo,
+	hasMergedPullRequest,
+} from '../../../git/utils/-webview/branch.landed.utils.js';
+import {
 	getBranchAssociatedPullRequest,
 	getBranchPullRequestsByHeadName,
 } from '../../../git/utils/-webview/branch.utils.js';
 import type { OverviewBranchMergeTarget } from '../../shared/overviewBranches.js';
-import { getBranchMergeTargetStatusInfo } from '../../shared/overviewEnrichment.utils.js';
 import type { WebviewHost } from '../../webviewProvider.js';
 import type {
 	GraphCurrentBranchMergeTarget,
@@ -82,20 +84,6 @@ export function canKeepVerdictWhileRecomputing(
 	nextUpstream: string | undefined,
 ): boolean {
 	return previous != null && !previous.pending && isSameIdentity(previous, next) && previousUpstream === nextUpstream;
-}
-
-export async function hasMergedPullRequest(
-	branch: GitBranch,
-	getAssociatedPullRequest: () => Promise<PullRequest | undefined>,
-	getPullRequestsByHeadName: () => Promise<PullRequest[] | undefined>,
-): Promise<boolean> {
-	const pr = await getAssociatedPullRequest().catch(() => undefined);
-	if (pr != null) return pr.state === 'merged';
-	if (!branch.upstream?.state.ahead) return false;
-
-	// KEEP: the by-ref read finds nothing once the host deletes a merged head branch, and Push would recreate it
-	const prs = await getPullRequestsByHeadName().catch(() => undefined);
-	return prs?.some(p => p.state === 'merged') ?? false;
 }
 
 /**
@@ -310,20 +298,35 @@ export class GraphMergeTargetService {
 				generation: this._generation,
 			};
 
-			if (!demand && branch.upstream != null && !branch.upstream.missing) {
+			if (branch.upstream != null && !branch.upstream.missing) {
 				// KEEP: drop another identity's verdict before the pull request wait, which can take seconds
 				if (this._verdict == null || !isSameIdentity(this._verdict, identity)) {
+					const branchChanged =
+						this._verdict == null ||
+						this._verdict.branch !== identity.branch ||
+						this._verdict.repoPath !== identity.repoPath;
 					this.cancelComputation();
-					this.publish({ ...identity, targetRef: undefined, status: undefined, liveUpstream: true });
+					this.publish({
+						...identity,
+						targetRef: undefined,
+						status: undefined,
+						pending: branchChanged || undefined,
+						liveUpstream: true,
+					});
 				}
 
-				const merged = await this.readPullRequestGate(branch, controller);
-				if (signal.aborted) return;
+				if (!demand || this._verdict?.pending) {
+					const merged = await this.readPullRequestGate(branch, controller);
+					if (signal.aborted) return;
 
-				// KEEP: the merged check can take seconds (#6205), so only a merged pull request runs it eagerly
-				if (!merged) {
-					this._stale = true;
-					return;
+					// KEEP: the merged check can take seconds (#6205), so only a merged pull request runs it eagerly
+					if (!merged) {
+						this.settlePending();
+						if (!demand) {
+							this._stale = true;
+							return;
+						}
+					}
 				}
 			}
 
@@ -360,8 +363,15 @@ export class GraphMergeTargetService {
 		} catch (ex) {
 			if (signal.aborted || isCancellationError(ex)) return;
 
+			this.settlePending();
 			Logger.error(ex, 'GraphMergeTargetService', 'refresh');
 		}
+	}
+
+	private settlePending(): void {
+		if (!this._verdict?.pending || this._computation != null) return;
+
+		this.publish({ ...this._verdict, pending: undefined });
 	}
 
 	private compute(
@@ -372,6 +382,7 @@ export class GraphMergeTargetService {
 		keep: boolean,
 		allowPending: boolean,
 	): void {
+		const carried = this._verdict?.pending === true && isSameIdentity(this._verdict, identity);
 		this.cancelComputation();
 		const controller = new AbortController();
 		this._computeController = controller;
@@ -381,9 +392,7 @@ export class GraphMergeTargetService {
 		const liveUpstream = (branch.upstream != null && !branch.upstream.missing) || undefined;
 
 		if (!keep) {
-			// A gone upstream with no verdict yet may mean the branch landed and its remote branch was deleted, so the
-			// header withholds Publish until this settles
-			const pending = allowPending && branch.upstream?.missing === true;
+			const pending = allowPending && (branch.upstream?.missing === true || carried);
 			this.publish({
 				...identity,
 				targetRef: undefined,
