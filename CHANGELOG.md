@@ -13,6 +13,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Adds _Delete Branch_ or _Delete Worktree_ to a merged pull request's details in the _Commit Graph_ when its local branch's work has landed ([#6403](https://github.com/gitkraken/vscode-gitlens/issues/6403))
 - Adds a `gitlens.hiddenRefPatterns` setting to choose which tool-generated ref namespaces stay out of the _Commit Graph_ and commit search &mdash; set a pattern to `false` to show it again ([#5929](https://github.com/gitkraken/vscode-gitlens/issues/5929))
 - Adds a _Hidden Refs_ section to GitLens settings to turn the built-in hidden ref patterns on or off and add your own, with validation ([#5929](https://github.com/gitkraken/vscode-gitlens/issues/5929))
+- Adds _Start Work on an Issue_ to _Launchpad_ and to the _Launchpad_ view's title bar &mdash; choose one of your issues and create a branch or worktree for it; in _Launchpad_, _Back_ returns to your pull requests, and the option is selected by default when you have no pull requests
 
 ### Changed
 
@@ -26,6 +27,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Fixed
 
+- Fixes staging and unstaging from views, _Inspect_ and the _Commit Graph_ failing silently when another Git process (such as an AI agent) holds the repository's index lock &mdash; GitLens now waits longer for the lock and, if it's still held, shows an error with a _Retry_ action ([#6352](https://github.com/gitkraken/vscode-gitlens/issues/6352))
 - Fixes _Merge Stack_ and _Rebase Stack_ counting pull requests in a stack that have already merged &mdash; after lower layers merge, merging a layer from the _Commit Graph_, _Launchpad_ or a branch's card now confirms only the pull requests it will actually merge ([#6408](https://github.com/gitkraken/vscode-gitlens/issues/6408))
 - Fixes GitLens silently failing when Git can't be found or used &mdash; blame, history and repositories disappeared without the error explaining why; GitLens now shows it, and setting `git.path` to a working Git restores everything without reloading the window ([#6343](https://github.com/gitkraken/vscode-gitlens/issues/6343))
 - Fixes the _Commit Graph_ header, _Working Changes_, branch details and _Overview_ offering _Push_, _Force Push_ or _Publish_ for a branch whose pull request was merged while its remote branch was kept, or deleted on the remote but not yet pruned locally &mdash; they now offer _Pull_ only to bring in follow-up work ([#6335](https://github.com/gitkraken/vscode-gitlens/issues/6335))
@@ -35,12 +37,14 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Fixes the AI model shown for composing commits, reviewing changes, and resolving conflicts staying on the previous default after you change the default AI model in GitLens, until the window is reloaded ([#6353](https://github.com/gitkraken/vscode-gitlens/issues/6353))
 - Fixes GitKraken MCP _Start Work_ waiting on a base branch picker when the issue's repository is open but GitLens only remembers clones that have since moved or been deleted &mdash; GitLens now finds the open clone, and when it can't find the repository or its default branch, _Start Work_ over MCP returns an error instead of asking ([#6122](https://github.com/gitkraken/vscode-gitlens/issues/6122))
 - Fixes the GitKraken MCP _Launchpad_ tool returning pull requests without GitLens Pro &mdash; it now refuses with a sign-in, email verification, or upgrade message ([#5681](https://github.com/gitkraken/vscode-gitlens/issues/5681))
+- Fixes GitLens downloading the GitKraken CLI again on every startup when it can't read the CLI's version output &mdash; GitLens now also reads a single version, as upcoming CLI releases report, instead of requiring separate core and installer versions ([#6103](https://github.com/gitkraken/vscode-gitlens/issues/6103))
 - Fixes toggling the _Commit Graph_'s _Only Follow First Parent_ setting not refreshing the graph until the repository changed
 - Fixes jumping to a commit in the _Commit Graph_ stopping short of its row when rows update while the jump is still travelling
 - Fixes translucent theme colors in the _Commit Graph_ being flattened onto the editor background instead of showing as the theme defines them
 - Fixes <kbd>Escape</kbd> not closing the _Commit Graph_'s overlay side bar while focus is on the rows and nothing is selected
 - Fixes the _Commit Graph_ never retrying avatars that failed to load
 - Fixes GitLens using a removed repository's or worktree's Git data for a new repository later created at the same path, when the removal happened while GitLens was still looking that path up
+- Fixes _Install Kepler_ failing when the connection drops or stalls during the download &mdash; the download now picks up where it stopped, and on Windows checking the setup's signature has more time before it gives up
 
 ## [19.7.0] - 2026-11-24
 
