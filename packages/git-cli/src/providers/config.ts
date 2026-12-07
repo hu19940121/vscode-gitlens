@@ -43,6 +43,11 @@ type RepositoryInfo =
 const mappedAuthorRegex = /(.+)\s<(.+)>/;
 const emptyArray: readonly never[] = Object.freeze([]);
 
+interface IgnoreConfig {
+	readonly excludesFile: string | undefined;
+	readonly ignoreCase: string | undefined;
+}
+
 /** How long after a failed read of the current user git isn't run again to read it */
 const failedCurrentUserReadWait = 60 * 1000;
 
@@ -261,6 +266,8 @@ export function mayConfigDifferByCheckout(listing: string): boolean {
 }
 
 export class ConfigGitSubProvider implements GitConfigSubProvider {
+	private ignoreConfigEnvironment?: Readonly<Record<string, string | undefined>>;
+
 	constructor(
 		private readonly context: GitServiceContext,
 		private readonly git: Git,
@@ -315,7 +322,13 @@ export class ConfigGitSubProvider implements GitConfigSubProvider {
 	private async getConfigCore(
 		repoPath: string | undefined,
 		key: string,
-		options?: { file?: string; global?: boolean; runGitLocally?: boolean; type?: GitConfigType },
+		options?: {
+			env?: Readonly<Record<string, string | undefined>>;
+			file?: string;
+			global?: boolean;
+			runGitLocally?: boolean;
+			type?: GitConfigType;
+		},
 	): Promise<string | undefined> {
 		const args = ['config', '--get'];
 		if (options?.file) {
@@ -329,7 +342,7 @@ export class ConfigGitSubProvider implements GitConfigSubProvider {
 		args.push(key);
 
 		const result = await this.git.run(
-			{ cwd: repoPath ?? '', errors: 'ignore', runLocally: options?.runGitLocally },
+			{ cwd: repoPath ?? '', env: options?.env, errors: 'ignore', runLocally: options?.runGitLocally },
 			...args,
 		);
 		return result.stdout.trim() || undefined;
@@ -340,49 +353,70 @@ export class ConfigGitSubProvider implements GitConfigSubProvider {
 	 * of a repository shares one read in the main checkout, unless the listing shows config that can differ by checkout
 	 * (see `mayConfigDifferByCheckout`) or the read failed; then a linked checkout reads its own.
 	 */
+	getIgnoreConfig(repoPath: string, options: { observableOnly: true }): Promise<IgnoreConfig | undefined>;
+	getIgnoreConfig(repoPath: string): Promise<IgnoreConfig>;
 	@trace({ quiet: true })
-	async getIgnoreConfig(
-		repoPath: string,
-	): Promise<{ excludesFile: string | undefined; ignoreCase: string | undefined }> {
+	async getIgnoreConfig(repoPath: string, options?: { observableOnly: true }): Promise<IgnoreConfig | undefined> {
+		const env = this.git.getRunEnvironment();
+		if (this.ignoreConfigEnvironment != null && env !== this.ignoreConfigEnvironment) {
+			this.cache.deleteIgnoreConfig();
+		}
+		this.ignoreConfigEnvironment = env;
 		const commonPath = this.cache.getCommonPath(repoPath);
 		const listing = await this.cache.getIgnoreConfigListing(repoPath, (path, cacheable, signal) =>
-			this.readIgnoreConfigListing(path, cacheable, signal),
+			this.readIgnoreConfigListing(path, env, cacheable, signal),
 		);
+		if (options?.observableOnly && (listing == null || mayConfigDifferByCheckout(listing))) return undefined;
+
 		if (listing != null && (repoPath === commonPath || !mayConfigDifferByCheckout(listing))) {
 			let excludesFile: string | undefined;
 			let ignoreCase: string | undefined;
-			// A key can repeat, and git answers with the last
 			for (const [key, value] of parseConfigListing(listing)) {
+				if (
+					options?.observableOnly &&
+					(key === 'include.path' || key.startsWith('includeif.') || key === 'core.worktree')
+				) {
+					return undefined;
+				}
+
 				if (key === 'core.excludesfile') {
+					if (options?.observableOnly && (!value || value !== value.trim())) return undefined;
+
 					excludesFile = value?.trim() || undefined;
 				} else if (key === 'core.ignorecase') {
-					// A key set without a value is true
-					ignoreCase = value == null ? 'true' : value.trim() || undefined;
+					ignoreCase = value == null ? 'true' : value.trim() || (options?.observableOnly ? '' : undefined);
 				}
 			}
 			return { excludesFile: excludesFile, ignoreCase: ignoreCase };
 		}
 
 		const [excludesFileResult, ignoreCaseResult] = await Promise.allSettled([
-			this.getConfig(repoPath, 'core.excludesFile'),
-			this.getConfig(repoPath, 'core.ignorecase'),
+			this.getConfigCore(repoPath, 'core.excludesFile', { env: env }),
+			this.getConfigCore(repoPath, 'core.ignorecase', { env: env }),
 		]);
 		return { excludesFile: getSettledValue(excludesFileResult), ignoreCase: getSettledValue(ignoreCaseResult) };
 	}
 
 	private async readIgnoreConfigListing(
 		cwd: string,
+		env: Readonly<Record<string, string | undefined>>,
 		cacheable: CacheController,
 		cancellation: AbortSignal | undefined,
 	): Promise<string | undefined> {
+		// KEEP: cache validation may defer this factory past an environment change.
+		if (env !== this.git.getRunEnvironment()) {
+			cacheable.invalidate();
+			return undefined;
+		}
+
 		// Conditional includes and `extensions.worktreeConfig` tell whether one checkout's listing holds for the others.
 		// Exit 1 is nothing set, a real answer; a failure must not reject, as the filter's per-checkout reads never did
 		const result = await this.git.run(
-			{ cwd: cwd, cancellation: cancellation, errors: 'ignore' },
+			{ cwd: cwd, env: env, cancellation: cancellation, errors: 'ignore' },
 			'config',
 			'--null',
 			'--get-regexp',
-			'^(core\\.excludesfile|core\\.ignorecase|includeif\\..*|extensions\\.worktreeconfig)$',
+			'^(core\\.excludesfile|core\\.ignorecase|core\\.worktree|include\\.path|includeif\\..*|extensions\\.worktreeconfig)$',
 		);
 		if (cancellation?.aborted) throw new CancellationError();
 

@@ -1,20 +1,20 @@
 {
 	"schemaVersion": 2,
 	"producer": "webpack --mode production --config-name webviews:common --config-name webviews --env analyzeBundle --env quick",
-	"sourceCommit": "57ab0ee23f19c2e259554933112fe9cf26302741",
+	"sourceCommit": "6c3903c2f0a1bd2b81f10013967709ad2888fb6b",
 	"entrypoint": "graph",
 	"enforcedMetrics": ["entrypoint", "graph.css", "shared.js"],
-	"budgetRationale": "Re-pinned for syncing core v0.48.0 to v0.58.0 onto main: the entrypoint grows by 25,905 bytes (+0.8%) against the Web Awesome removal pin (#6326), from 3,063,406 to 3,089,311, of which graph.js is +21,648, graph.css +3,683 and shared.js +574. Neither side's pin survives the sync: main's was measured without core's graph work and core's with Web Awesome still in the bundle. The growth is core's commit graph that an outside host can embed, which core pinned at +23,524 bytes on its own baseline: the host surface (header, message and ref metadata options, a host's own localizer, a keymap registrar per graph, embed and drive methods, the typed event map), the full-color token defaults, and the metadata requests and redraws limited to rows on screen. The remainder accrued from core's later graph commits and was not measured separately. Not a new dependency or a module moving between chunks. Ceilings keep their prior headroom: 12 KiB above baseline on the entrypoint, 4 KiB on shared.js (loaded by every webview), and graph.css's accounted allowance.",
+	"budgetRationale": "Re-pinned for the Commit Graph header's Layout button and popover (#6228): the entrypoint grows by 23,061 bytes (+0.7%) against the first-row redesign pin, from 3,158,089 to 3,181,150; graph.js grows by 22,467, shared.js by 594 and graph.css is unchanged. The growth is new feature code: the gl-graph-layout-popover component (the show and hide rows with their state and shortcut hints, the details placement thumbnails moved out of the header, the default-layout commands, and its keyboard handling), the controller that folds the search row's layout buttons into it when the search field runs short of room, and the minimap state mapping; the shared.js growth is the search box's compact mode, which hides its match toggles and Show Results in Side Bar in a narrow view. Not a new dependency or a module moving between chunks. Previous pin: Re-pinned for the Commit Graph header's first-row redesign (#6228): the entrypoint grows by 43,143 bytes (+1.4%) against the Review Changes pin on main, from 3,114,946 to 3,158,089, all of it graph.js (+43,479); shared.js shrinks by 336 and graph.css is unchanged. The growth is new feature code in the graph chunk: the gl-location-capsule component that holds the repository and branch with their tooltips and menus; the git actions rewritten as one state-driven split action with a menu, a hover card per action and a shared auto-fetch row, replacing the separate fetch, publish and push/pull buttons; and the controller that collapses the row to fit narrow views. repo-button-group and ref-button leave the header but stay in the bundle, because breadcrumbs and merge-target-status still use them. Not a new dependency or a module moving between chunks: package.json, the lockfile and the entrypoint's three assets are unchanged. Ceilings keep their prior headroom: 12 KiB above baseline on the entrypoint, 4 KiB on shared.js (loaded by every webview), and graph.css's accounted allowance.",
 	"baselineBytes": {
-		"entrypoint": 3089311,
-		"graph.js": 2135657,
-		"graph.css": 156624,
-		"shared.js": 797030
+		"entrypoint": 3181150,
+		"graph.js": 2221930,
+		"graph.css": 160050,
+		"shared.js": 799170
 	},
 	"maximumBytes": {
-		"entrypoint": 3101599,
-		"graph.js": 2135657,
-		"graph.css": 163505,
-		"shared.js": 801126
+		"entrypoint": 3193438,
+		"graph.js": 2221930,
+		"graph.css": 166931,
+		"shared.js": 803266
 	}
 }

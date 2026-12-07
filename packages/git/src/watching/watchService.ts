@@ -2,6 +2,7 @@ import type { UnifiedDisposable } from '@gitlens/utils/disposable.js';
 import type { Event } from '@gitlens/utils/event.js';
 import { Emitter } from '@gitlens/utils/event.js';
 import { isDescendant, relative } from '@gitlens/utils/path.js';
+import { isLinux, isWindows } from '@gitlens/utils/platform.js';
 import type { ResourceUsage } from '@gitlens/utils/resourceUsage.js';
 import { getRepositoryKey } from '@gitlens/utils/uri.js';
 import type { GitDir, RepositoryChange } from '../models/repository.js';
@@ -15,6 +16,9 @@ import type {
 	FileWatcherReliability,
 	FileWatchEvent,
 	FileWatchingProvider,
+	GitIgnoreRefreshReason,
+	GitIgnoreWatchInputs,
+	GitIgnoringFileWatcher,
 } from './provider.js';
 import { createWorkingTreeNoiseFilter, workingTreeExcludes } from './watcherPatterns.js';
 import type { WatchGroupHooks } from './watchGroup.js';
@@ -28,15 +32,44 @@ import { RepositoryWatchSession } from './watchSession.js';
  */
 const maxBufferedWorkingTreePaths = 5000;
 
-/** Trailing debounce before the git-ignored directory set is re-read after an ignore rule changes */
-const ignoredDirectoriesRefreshDelayMs = 500;
+const maxIgnoreCheckPaths = 1000;
+const ignoreCheckDelayMs = 100;
+
+type IgnorePathChecker = (paths: readonly string[], cancellation: AbortSignal) => Promise<ReadonlySet<string>>;
+
+interface IgnoreCheckBatch {
+	readonly check: IgnorePathChecker;
+	paths: Map<string, { relativePath: string; deleted: boolean }>;
+	timer?: ReturnType<typeof setTimeout>;
+	controller?: AbortController;
+	incomplete: boolean;
+}
+
+const ignorePruningRefreshDelayMs = 500;
+
+interface GitIgnoreDelegation {
+	readonly watcher: GitIgnoringFileWatcher;
+	initialApplied: boolean;
+	refreshing: boolean;
+	verified: boolean;
+	pendingRefresh?: Exclude<GitIgnoreRefreshReason, 'initial'>;
+}
+
+interface CreatedWorkingTreeWatcher {
+	readonly watcher: FileWatcher;
+	readonly reliability: FileWatcherReliability;
+	readonly awaitingStartAck: boolean;
+	readonly delegation?: GitIgnoreDelegation;
+}
 
 interface WorkingTreeWatcherEntry {
 	readonly session: RepositoryWatchSession;
 	/** The event handler shared by every watcher this entry has had — a re-created watcher reuses it */
 	readonly onEvent: (event: FileWatchEvent) => void;
+	readonly ignoreCheck?: IgnoreCheckBatch;
 	readonly filter?: GitIgnoreFilter;
-	watcher: FileWatcher;
+	watcher: FileWatcher | undefined;
+	delegation?: GitIgnoreDelegation;
 	/** The git-ignored directories the live watcher was created excluding (on top of the static set) */
 	ignoredDirectories: readonly string[];
 	/** Bumped by every ignore-rule change and by stopping; a read that lands under a different value is stale */
@@ -47,8 +80,8 @@ interface WorkingTreeWatcherEntry {
 	refreshTimer?: ReturnType<typeof setTimeout>;
 	/** What the live watcher last reported; a re-created watcher starts over from its own report */
 	reliability: FileWatcherReliability;
-	/** The live watcher has yet to call the `onDidStart` its provider promised (see `callsOnDidStart`) */
 	starting: boolean;
+	awaitingStartAck: boolean;
 	/** Compares the host's working-tree fingerprint while the watcher isn't `reliable` */
 	pollTarget?: PollTarget;
 	/**
@@ -111,10 +144,21 @@ export interface WatchServiceOptions {
 	/** Returns a GitIgnoreFilter for a given repo. When absent or returns undefined, gitignore filtering is skipped. */
 	readonly getIgnoreFilter?: (repoPath: string, gitDirPath: string) => GitIgnoreFilter | undefined;
 	/**
-	 * Returns the repo-relative directories an ignore rule matches, for a watching provider that prunes
-	 * `excludes` natively (`supportsExcludes`). Never called for one that doesn't. A rejection keeps the static set.
+	 * Confirms rule matches against the checkout's current Git index when processing a batch of events.
+	 * A provider can prune ahead of the checker when it preserves indexed paths under live metadata coverage.
+	 */
+	readonly getIgnorePathChecker?: (repoPath: string) => IgnorePathChecker | undefined;
+	/**
+	 * Returns repo-relative ignored directories for legacy native exclude pruning (`supportsExcludes`).
+	 * A rejection keeps the existing excludes.
 	 */
 	readonly getIgnoredDirectories?: (repoPath: string) => Promise<readonly string[]>;
+	/** Inputs for a provider-managed watch. Undefined or a rejection selects ordinary watching. */
+	readonly getGitIgnoreWatchInputs?: (
+		repoPath: string,
+		gitDir: GitDir,
+		options?: { refreshConfig?: boolean },
+	) => Promise<GitIgnoreWatchInputs | undefined>;
 	/**
 	 * Returns the absolute, normalized folders whose worktrees are ignored (see `GitProvider.getIgnoredWorktreeRoots`):
 	 * with a `readFile` and a `readDirectory`, the watcher's reports of their admin entries reach no session. Asked
@@ -128,7 +172,7 @@ export interface WatchServiceOptions {
 	 * them unwatched. Asked once per common git dir, when its first session starts watching.
 	 */
 	readonly getIgnoredWorktreeFolders?: (repoPath: string) => readonly string[];
-	/** Opts into polling the watchers that report they can't be trusted. When absent, no watcher is asked. */
+	/** Opts into polling the watchers that report they can't be trusted. Metadata coverage for tracked-path protection is independent of polling. */
 	readonly polling?: WatchPollingOptions;
 	/**
 	 * Reads a file's bytes; a rejection means it couldn't be read. With it, each report of a repository's shared
@@ -242,10 +286,13 @@ export class RepositoryWatchService implements UnifiedDisposable {
 	private readonly defaultRepoMaxWaitMs?: number;
 	private readonly defaultWorkingTreeMaxWaitMs?: number;
 	private readonly getIgnoreFilter?: (repoPath: string, gitDirPath: string) => GitIgnoreFilter | undefined;
+	private readonly getIgnorePathChecker?: WatchServiceOptions['getIgnorePathChecker'];
 	private readonly getIgnoredDirectories?: (repoPath: string) => Promise<readonly string[]>;
+	private readonly getGitIgnoreWatchInputs?: WatchServiceOptions['getGitIgnoreWatchInputs'];
 	private readonly getIgnoredWorktreeRoots?: (repoPath: string) => Promise<readonly string[]>;
 	private readonly getIgnoredWorktreeFolders?: (repoPath: string) => readonly string[];
 	private readonly provider: FileWatchingProvider;
+	private readonly trackedPruning: boolean;
 	private readonly poller: GitDirPoller | undefined;
 	private readonly readFile: ((path: string) => Promise<Uint8Array>) | undefined;
 	private readonly readDirectory: ((path: string) => Promise<readonly (readonly [string, number])[]>) | undefined;
@@ -264,12 +311,15 @@ export class RepositoryWatchService implements UnifiedDisposable {
 
 	constructor(options: WatchServiceOptions) {
 		this.provider = options.watchingProvider;
+		this.trackedPruning = this.provider.supportsTrackedGitIgnorePaths === true;
 		this.defaultRepoDelayMs = options.defaultRepoDelayMs;
 		this.defaultWorkingTreeDelayMs = options.defaultWorkingTreeDelayMs;
 		this.defaultRepoMaxWaitMs = options.defaultRepoMaxWaitMs;
 		this.defaultWorkingTreeMaxWaitMs = options.defaultWorkingTreeMaxWaitMs;
 		this.getIgnoreFilter = options.getIgnoreFilter;
+		this.getIgnorePathChecker = options.getIgnorePathChecker;
 		this.getIgnoredDirectories = options.getIgnoredDirectories;
+		this.getGitIgnoreWatchInputs = options.getGitIgnoreWatchInputs;
 		this.getIgnoredWorktreeRoots = options.getIgnoredWorktreeRoots;
 		this.getIgnoredWorktreeFolders = options.getIgnoredWorktreeFolders;
 		this.readFile = options.readFile;
@@ -352,6 +402,10 @@ export class RepositoryWatchService implements UnifiedDisposable {
 					onLastRepoSubscriber: (): void => {
 						const rec = this.sessionMap.get(repoPath);
 						if (rec != null) {
+							const entry = this.wtWatchers.get(repoPath);
+							if (entry?.delegation != null) {
+								this.relinquishIgnoreDelegation(entry);
+							}
 							this.disconnectFromWatchGroup(rec);
 						}
 					},
@@ -371,6 +425,16 @@ export class RepositoryWatchService implements UnifiedDisposable {
 				},
 				onDidFireRepoChange: (event): void => {
 					this._onDidChangeRepository.fire(event);
+					const entry = this.wtWatchers.get(repoPath);
+					if (entry?.delegation == null || this.trackedPruning) return;
+
+					if (
+						event.changes.has('index') ||
+						event.changes.has('head') ||
+						(event.changes.has('config') && !event.configConfined)
+					) {
+						this.refreshWorkingTreeFilter(repoPath);
+					}
 				},
 				onDidFireWorkingTreeChange: (repoPath): void => {
 					this._onDidChangeWorkingTree.fire(repoPath);
@@ -433,7 +497,28 @@ export class RepositoryWatchService implements UnifiedDisposable {
 	): void {
 		if (this._disposed) return;
 
-		this.sessionMap.get(getRepositoryKey(repoPath))?.session.noteSelfWrite(changes, refs, options);
+		const key = getRepositoryKey(repoPath);
+		const entry = this.wtWatchers.get(key);
+		if (
+			entry != null &&
+			(entry.ignoreCheck != null || this.trackedPruning) &&
+			(changes.length === 0 ||
+				changes.some(
+					change =>
+						change === 'index' ||
+						change === 'head' ||
+						change === 'config' ||
+						change === 'ignores' ||
+						change === 'unknown',
+				))
+		) {
+			if (entry.delegation != null) {
+				this.refreshWorkingTreeFilter(key);
+			} else {
+				this.invalidateIgnoreCheck(entry);
+			}
+		}
+		this.sessionMap.get(key)?.session.noteSelfWrite(changes, refs, options);
 	}
 
 	/**
@@ -491,6 +576,9 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		for (const record of this.sessionMap.values()) {
 			record.session.suspend();
 		}
+		for (const entry of this.wtWatchers.values()) {
+			this.invalidateIgnoreCheck(entry);
+		}
 		this.poller?.suspend();
 	}
 
@@ -500,6 +588,15 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		for (const record of this.sessionMap.values()) {
 			const delayMs = getDelay?.(record.session);
 			record.session.resume(delayMs);
+			const entry = this.wtWatchers.get(record.session.repoPath);
+			if (entry == null) continue;
+
+			if (this.poller == null && entry.watcher == null) {
+				this.placeFallbackWorkingTreeWatcher(entry);
+			}
+			if (entry.ignoreCheck != null) {
+				this.scheduleIgnoreCheck(entry, entry.ignoreCheck);
+			}
 		}
 		this.poller?.resume();
 	}
@@ -549,6 +646,19 @@ export class RepositoryWatchService implements UnifiedDisposable {
 				configBranches?: ReadonlySet<string>,
 				movedWorktree?: string,
 			): void => {
+				const entry = this.wtWatchers.get(session.repoPath);
+				const indexMayHaveChanged = changes.includes('index') || changes.includes('head');
+				if (!overflow && entry != null && (indexMayHaveChanged || changes.includes('config'))) {
+					if (
+						this.trackedPruning &&
+						entry.delegation != null &&
+						(indexMayHaveChanged || configBranches == null)
+					) {
+						this.refreshWorkingTreeFilter(session.repoPath);
+					} else {
+						this.invalidateIgnoreCheck(entry);
+					}
+				}
 				if (overflow) {
 					session.pushUnfencedRepoChanges(changes);
 				} else {
@@ -574,8 +684,8 @@ export class RepositoryWatchService implements UnifiedDisposable {
 					h.onFetchHeadChanged?.(repoPath);
 				}
 			},
-			onIgnoresChanged: (repoPath: string): void => {
-				this.refreshWorkingTreeFilter(repoPath);
+			onIgnoresChanged: (repoPath, overflow): void => {
+				this.refreshWorkingTreeFilter(repoPath, overflow ? 'recovery' : 'metadata');
 				for (const h of watchHooks) {
 					h.onIgnoresChanged?.(repoPath);
 				}
@@ -586,6 +696,20 @@ export class RepositoryWatchService implements UnifiedDisposable {
 					refs.add(ref);
 				}
 				return refs;
+			},
+			onMetadataCoverageChanged: live => {
+				const entry = this.wtWatchers.get(session.repoPath);
+				if (entry == null || !this.trackedPruning) return;
+
+				if (!live) {
+					this.relinquishIgnoreDelegation(entry);
+				} else if (
+					entry.delegation == null &&
+					this.provider.createGitIgnoringWatcher != null &&
+					this.getGitIgnoreWatchInputs != null
+				) {
+					this.replaceWithCoveredWatcher(entry);
+				}
 			},
 			onUnwatchableChanged: (): void => this.updateWatchMode(record),
 		};
@@ -631,6 +755,7 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		const connected = group?.sessions.has(repoPath) ?? false;
 		const wt = this.wtWatchers.get(repoPath);
 		if (!connected && wt == null) return undefined;
+		if (this.poller == null && wt?.watcher == null) return connected ? 'events' : undefined;
 
 		return group?.isUnwatchable(repoPath) || wt?.reliability === 'unwatchable' ? 'poll' : 'events';
 	}
@@ -655,7 +780,6 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		if (this.wtWatchers.has(repoPath)) return;
 
 		const canPrune = this.canPruneIgnoredDirectories();
-		// Assigned once the first watcher exists; read by the handlers below instead of a map lookup per event
 		let entry: WorkingTreeWatcherEntry | undefined;
 
 		let filter: GitIgnoreFilter | undefined;
@@ -663,14 +787,27 @@ export class RepositoryWatchService implements UnifiedDisposable {
 			filter = this.getIgnoreFilter(repoPath, gitDir.uri.fsPath);
 		}
 
-		// Buffer events while the gitignore filter loads, then replay
-		let filterReady = filter == null;
-		let buffered: string[] | undefined = filter != null ? [] : undefined;
+		const check = this.getIgnorePathChecker?.(repoPath);
+		const deliverUnchecked = this.trackedPruning && check == null;
+		let filterReady = filter == null || deliverUnchecked;
+		let buffered: FileWatchEvent[] | undefined = filterReady ? undefined : [];
 		let bufferIncomplete = false;
 
-		// Ahead of `ready()`, so the replay below waits for rules that may have changed while nothing watched them
+		const rootPrefix = repoPath.endsWith('/') ? repoPath : `${repoPath}/`;
+		const getRelativeEventPath = (path: string): string | undefined => {
+			if (!isWindows && path.startsWith('/') && repoPath.startsWith('/')) {
+				const prefix = path.slice(0, rootPrefix.length);
+				if (prefix !== rootPrefix && (isLinux || prefix.toLowerCase() !== rootPrefix.toLowerCase())) {
+					return undefined;
+				}
+
+				return path.slice(prefix.length);
+			}
+
+			return isDescendant(path, repoPath) ? relative(repoPath, path) : undefined;
+		};
 		const revalidated = filter?.revalidate();
-		if (filter != null) {
+		if (!filterReady && filter != null) {
 			const replay = (): void => {
 				const pending = buffered;
 				const incomplete = bufferIncomplete;
@@ -678,125 +815,133 @@ export class RepositoryWatchService implements UnifiedDisposable {
 				buffered = undefined;
 				bufferIncomplete = false;
 
-				if (!pending?.length) return;
+				if (entry == null || this.wtWatchers.get(repoPath) !== entry) return;
 
-				const paths = filterWorkingTreePaths(pending, repoPath, filter);
-				if (paths.length > 0 || incomplete) {
-					session.pushWorkingTreeChanges(paths, incomplete);
+				const deliver: string[] = [];
+				for (const event of pending ?? []) {
+					const relativePath = getRelativeEventPath(event.path);
+					if (
+						relativePath != null &&
+						this.shouldDeliverWorkingTreePath(entry, event.path, relativePath, event.reason === 'delete')
+					) {
+						deliver.push(event.path);
+					}
+				}
+				if (deliver.length || incomplete) {
+					session.pushWorkingTreeChanges(deliver, incomplete);
 				}
 			};
-			// A failed load still replays: the filter keeps the rules it had (none before its first load) and errs
-			// toward "not ignored", so an extra refresh is the worst case, where dropping the buffer loses real changes
 			void filter
 				.ready()
 				.then(replay, replay)
 				.catch(() => {});
 		}
 
-		// An ignore rule changed (or may have): refresh the filter (unless it already reloaded) and the pruned set, and
-		// notify the host
-		const onIgnoreRulesChanged = (refreshFilter: boolean): void => {
+		const onIgnoreRulesChanged = (refreshFilter: boolean, reason: 'worktree' | 'recovery' = 'worktree'): void => {
 			if (refreshFilter && filter != null) {
-				void filter.refresh();
+				this.reloadIgnoreFilter(filter, reason !== 'worktree' && entry?.delegation != null);
 			}
 			if (entry != null) {
-				this.scheduleIgnoredDirectoriesRefresh(entry);
+				this.invalidateIgnoreCheck(entry);
+				this.scheduleIgnorePruningRefresh(entry, reason);
 			}
-			// See `connectToWatchGroup` for the iterate-at-fire-time rationale.
 			for (const h of watchHooks) {
 				h.onGitIgnoreChanged?.(repoPath);
 			}
-			// Route the ignore-rule change through the repo channel as an `ignores` change (like `info/exclude`),
-			// so it reaches EVERY session subscriber — including a closed secondary worktree's `watch()` `repoSub`,
-			// which has no `onGitIgnoreChanged` hook and would otherwise keep a stale untracked-file list. Coalesces
-			// with any hook-fired `ignores` above, so open repos don't double. Unfenced: it comes from the working tree,
-			// which a self-write never holds back.
 			session.pushUnfencedRepoChanges(['ignores']);
 		};
 
-		// Compiled once per watcher: the check runs on every raw event, ahead of anything else
 		const isNoise = createWorkingTreeNoiseFilter(repoPath);
 
 		const onEvent = (event: FileWatchEvent): void => {
-			// Dropped events: nothing to filter or buffer, the whole tree needs a re-read. A `.gitignore` edit may be
-			// among them, and a filter left on the old rules would keep dropping changes they used to ignore
+			const startingDelegation = entry?.starting === true && entry.delegation != null;
 			if (event.reason === 'overflow') {
-				session.pushWorkingTreeChanges([], true);
-				onIgnoreRulesChanged(true);
+				onIgnoreRulesChanged(true, 'recovery');
+				if (entry?.delegation == null || !this.trackedPruning) {
+					session.pushWorkingTreeChanges([], true);
+				}
 				return;
 			}
 
-			// Fast noise check (node_modules, .git, .watchman-cookie-) of the part of the path inside the repository
 			if (isNoise(event.path)) return;
 
-			// Detect .gitignore changes (nested ones too, unless git skips them for sitting in an ignored directory).
-			// The root .gitignore is only an ignore change; a nested one is also an ordinary working-tree change.
-			const relativePath = isDescendant(event.path, repoPath) ? relative(repoPath, event.path) : undefined;
+			const relativePath = getRelativeEventPath(event.path);
 			if (relativePath === '.gitignore') {
 				onIgnoreRulesChanged(true);
 				return;
 			}
 
-			// Asks about the directory, not the file: a `.gitignore` that matches its own rules (a `*`) is still read
 			if (
 				relativePath?.endsWith('/.gitignore') &&
-				!(filterReady && filter?.isIgnored(relativePath.slice(0, -'.gitignore'.length)))
+				(deliverUnchecked ||
+					entry?.delegation != null ||
+					!(filterReady && filter?.isIgnored(relativePath.slice(0, -'.gitignore'.length))))
 			) {
 				onIgnoreRulesChanged(true);
 			}
 
+			if (startingDelegation) return;
+
 			if (!filterReady) {
-				// Buffer until the gitignore filter is ready. Capped: `ready()` awaits a `core.excludesFile`
-				// read, which queues behind every other git command, so this window can stay open for a long
-				// time — and these paths haven't been gitignore-filtered yet, so a build's output all lands
-				// here. Past the cap, stop retaining and mark the batch partial rather than growing.
 				if (buffered != null && buffered.length >= maxBufferedWorkingTreePaths) {
 					bufferIncomplete = true;
 					return;
 				}
 
-				buffered?.push(event.path);
+				buffered?.push(event);
 				return;
 			}
 
-			// Gitignore filter (sync after ready)
-			if (filter != null && relativePath != null && filter.isIgnored(relativePath)) {
-				if (canPrune && entry != null) {
-					this.onIgnoredEvent(entry, filter, relativePath);
-				}
-				return;
-			}
+			if (entry != null && this.wtWatchers.get(repoPath) !== entry) return;
 
-			session.pushWorkingTreeChanges([event.path]);
+			if (
+				deliverUnchecked ||
+				entry == null ||
+				this.shouldDeliverWorkingTreePath(entry, event.path, relativePath, event.reason === 'delete')
+			) {
+				session.pushWorkingTreeChanges([event.path]);
+			}
 		};
 
-		// A read from before the watch last stopped; should the rules have moved since, `revalidate` brings a re-read
-		const kept = canPrune && filter != null ? this.keptIgnoredDirectories.get(filter) : undefined;
-		const created = this.createWorkingTreeWatcher(
-			repoPath,
-			onEvent,
-			kept != null ? [...workingTreeExcludes, ...kept] : workingTreeExcludes,
-		);
+		const kept = check == null && canPrune && filter != null ? this.keptIgnoredDirectories.get(filter) : undefined;
+		const eligible =
+			this.getGitIgnoreWatchInputs != null &&
+			(this.trackedPruning
+				? this.watchGroups.get((gitDir.commonUri ?? gitDir.uri).fsPath)?.hasLiveMetadataCoverage(repoPath)
+				: check == null && this.isConnected(record));
+		const created =
+			(eligible ? this.createWorkingTreeWatcher(repoPath, onEvent, workingTreeExcludes, true) : undefined) ??
+			this.createWorkingTreeWatcher(
+				repoPath,
+				onEvent,
+				kept != null ? [...workingTreeExcludes, ...kept] : workingTreeExcludes,
+			);
 		entry = {
+			ignoreCheck: check && {
+				check: check,
+				paths: new Map(),
+				incomplete: false,
+			},
 			session: session,
 			onEvent: onEvent,
 			filter: filter,
 			watcher: created.watcher,
-			ignoredDirectories: kept ?? [],
+			delegation: created.delegation,
+			ignoredDirectories: created.delegation == null ? (kept ?? []) : [],
 			generation: 0,
 			reading: false,
 			rereadQueued: false,
 			reliability: 'reliable',
-			starting: created.starting,
+			starting: created.awaitingStartAck || created.delegation != null,
+			awaitingStartAck: created.awaitingStartAck,
 		};
 		this.wtWatchers.set(repoPath, entry);
-		this.setWorkingTreeReliability(entry, created.reliability, true);
+		this.reconcileWorkingTreeLifecycle(entry, created.reliability, { initial: true });
 
-		if (canPrune && kept == null) {
-			void this.refreshIgnoredDirectories(entry, repoPath);
+		if (entry.delegation != null || (canPrune && kept == null)) {
+			this.refreshIgnorePruning(entry);
 		}
 
-		// The kept read predates the rules either outcome lands on, so it goes even when the watch has stopped meanwhile
 		void revalidated?.then(
 			changed => {
 				if (!changed) return;
@@ -819,105 +964,264 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		);
 	}
 
+	private shouldDeliverWorkingTreePath(
+		entry: WorkingTreeWatcherEntry,
+		path: string,
+		relativePath: string | undefined,
+		deleted = false,
+	): boolean {
+		const filter = entry.filter;
+		if (relativePath == null || filter == null) return true;
+
+		const batch = entry.ignoreCheck;
+		if (!filter.isIgnored(relativePath) && !(batch != null && filter.isIgnored(`${relativePath}/`))) return true;
+
+		if (batch == null) {
+			if (entry.delegation == null && this.canPruneIgnoredDirectories()) {
+				this.onIgnoredEvent(entry, filter, relativePath);
+			}
+			return false;
+		}
+
+		if (batch.incomplete) return false;
+
+		const previous = batch.paths.get(path);
+		if (this._suspended || (batch.paths.size >= maxIgnoreCheckPaths && previous == null)) {
+			batch.paths.clear();
+			batch.incomplete = true;
+		} else {
+			batch.paths.set(path, { relativePath: relativePath, deleted: deleted || previous?.deleted === true });
+		}
+		this.scheduleIgnoreCheck(entry, batch);
+		return false;
+	}
+
+	private invalidateIgnoreCheck(entry: WorkingTreeWatcherEntry): void {
+		const batch = entry.ignoreCheck;
+		if (batch == null) return;
+
+		if (batch.controller != null || batch.paths.size) {
+			clearTimeout(batch.timer);
+			batch.timer = undefined;
+			batch.controller?.abort();
+			batch.controller = undefined;
+			batch.paths.clear();
+			batch.incomplete = true;
+		}
+		this.scheduleIgnoreCheck(entry, batch);
+	}
+
+	private scheduleIgnoreCheck(entry: WorkingTreeWatcherEntry, batch: IgnoreCheckBatch): void {
+		if (
+			this._suspended ||
+			batch.controller != null ||
+			batch.timer != null ||
+			(!batch.paths.size && !batch.incomplete)
+		) {
+			return;
+		}
+
+		batch.timer = setTimeout(() => {
+			batch.timer = undefined;
+			void this.flushIgnoreCheck(entry, batch);
+		}, ignoreCheckDelayMs);
+	}
+
+	private async flushIgnoreCheck(entry: WorkingTreeWatcherEntry, batch: IgnoreCheckBatch): Promise<void> {
+		if (batch.incomplete) {
+			batch.incomplete = false;
+			entry.session.pushWorkingTreeChanges([], true);
+			return;
+		}
+
+		const paths = batch.paths;
+		const generation = entry.generation;
+		batch.paths = new Map();
+		const controller = new AbortController();
+		batch.controller = controller;
+		let ignored: ReadonlySet<string> | undefined;
+		try {
+			ignored = await batch.check(
+				Array.from(paths.values(), item => item.relativePath),
+				controller.signal,
+			);
+		} catch {
+			// KEEP: a failed index check can conceal edits to tracked files.
+		}
+		if (this.wtWatchers.get(entry.session.repoPath) !== entry || batch.controller !== controller) return;
+
+		batch.controller = undefined;
+
+		if (ignored == null || generation !== entry.generation) {
+			entry.session.pushWorkingTreeChanges([], true);
+		} else {
+			const delivered: string[] = [];
+			let ignoredDeletion = false;
+			for (const [path, { relativePath, deleted }] of paths) {
+				if (!ignored.has(relativePath)) {
+					delivered.push(path);
+				} else {
+					ignoredDeletion ||= deleted;
+				}
+			}
+			if (delivered.length || ignoredDeletion) {
+				entry.session.pushWorkingTreeChanges(delivered, ignoredDeletion);
+			}
+		}
+		this.scheduleIgnoreCheck(entry, batch);
+	}
+
 	private stopWorkingTreeWatcher(repoPath: string): void {
 		const entry = this.wtWatchers.get(repoPath);
 		if (entry == null) return;
 
-		// Drops any read still in flight, and any refresh waiting on its debounce
 		entry.generation++;
+		clearTimeout(entry.ignoreCheck?.timer);
+		entry.ignoreCheck?.controller?.abort();
 		clearTimeout(entry.refreshTimer);
 		entry.refreshTimer = undefined;
-		entry.watcher.dispose();
+		this.wtWatchers.delete(repoPath);
+		entry.watcher?.dispose();
 		if (entry.pollTarget != null) {
 			this.poller?.delete(entry.pollTarget);
 			entry.pollTarget = undefined;
 		}
-		this.wtWatchers.delete(repoPath);
 	}
 
-	/**
-	 * Creates a working-tree watcher, with the reliability it reported before returning, and whether it has yet to call
-	 * the `onDidStart` its provider promised
-	 */
 	private createWorkingTreeWatcher(
 		repoPath: string,
 		onEvent: (event: FileWatchEvent) => void,
 		excludes: readonly string[],
-	): { watcher: FileWatcher; reliability: FileWatcherReliability; starting: boolean } {
+	): CreatedWorkingTreeWatcher;
+	private createWorkingTreeWatcher(
+		repoPath: string,
+		onEvent: (event: FileWatchEvent) => void,
+		excludes: readonly string[],
+		tryDelegation: true,
+	): CreatedWorkingTreeWatcher | undefined;
+	private createWorkingTreeWatcher(
+		repoPath: string,
+		onEvent: (event: FileWatchEvent) => void,
+		excludes: readonly string[],
+		tryDelegation = false,
+	): CreatedWorkingTreeWatcher | undefined {
 		let watcher: FileWatcher | undefined;
 		let started = false;
-		// Not given to `.git` watchers: a host places one for every checkout at startup, and each would cost a rescan
 		const onDidStart = (): void => {
 			if (started) return;
 
 			started = true;
-			// A watch that was live before `createWatcher` returned missed nothing
-			if (watcher == null) return;
-
-			// The same rescan as a watch coming back, and only for the live watcher, never one already replaced or stopped
 			const entry = this.wtWatchers.get(repoPath);
-			if (entry?.watcher === watcher) {
-				entry.starting = false;
-				entry.session.pushWorkingTreeChanges([], true);
+			if (watcher != null && entry?.watcher === watcher) {
+				entry.awaitingStartAck = false;
+				this.reconcileWorkingTreeLifecycle(entry, entry.reliability, { rescan: entry.delegation == null });
+				if (this.trackedPruning && entry.delegation?.initialApplied && !entry.delegation.verified) {
+					this.refreshIgnorePruning(entry);
+				}
 			}
 		};
 
-		if (this.poller == null) {
-			watcher = this.provider.createWatcher(repoPath, '**', onEvent, {
-				excludes: excludes,
-				onDidStart: onDidStart,
-			});
-			return {
-				watcher: watcher,
-				reliability: 'reliable',
-				starting: this.provider.callsOnDidStart === true && !started,
-			};
-		}
-
 		let reliability: FileWatcherReliability = 'reliable';
+		const onDidChangeReliability = (state: FileWatcherReliability): void => {
+			if (watcher == null) {
+				reliability = state;
+				return;
+			}
+
+			const entry = this.wtWatchers.get(repoPath);
+			if (entry?.watcher === watcher) {
+				this.reconcileWorkingTreeLifecycle(entry, state);
+			}
+		};
 		const options: FileWatcherOptions = {
 			excludes: excludes,
 			onDidStart: onDidStart,
-			onDidChangeReliability: state => {
-				if (watcher == null) {
-					reliability = state;
-					return;
-				}
-
-				// Only the live watcher speaks for the working tree, never one already replaced
-				const entry = this.wtWatchers.get(repoPath);
-				if (entry?.watcher === watcher) {
-					this.setWorkingTreeReliability(entry, state);
-				}
-			},
+			...(this.poller != null || this.trackedPruning
+				? { onDidChangeReliability: onDidChangeReliability }
+				: undefined),
 		};
-		watcher = this.provider.createWatcher(repoPath, '**', onEvent, options);
+		const emit = (event: FileWatchEvent): void => {
+			if (watcher == null ? !tryDelegation : this.wtWatchers.get(repoPath)?.watcher === watcher) {
+				onEvent(event);
+			}
+		};
+		if (tryDelegation) {
+			const delegated = this.provider.createGitIgnoringWatcher?.(repoPath, emit, options);
+			if (delegated == null) return undefined;
+
+			watcher = delegated;
+			return {
+				watcher: watcher,
+				reliability: reliability,
+				awaitingStartAck: (this.provider.callsOnDidStart === true || this.trackedPruning) && !started,
+				delegation: { watcher: delegated, initialApplied: false, refreshing: false, verified: false },
+			};
+		}
+
+		watcher = this.provider.createWatcher(repoPath, '**', emit, options);
 		return {
 			watcher: watcher,
 			reliability: reliability,
-			starting: this.provider.callsOnDidStart === true && !started,
+			awaitingStartAck: this.provider.callsOnDidStart === true && !started,
 		};
 	}
 
-	private setWorkingTreeReliability(
+	private replaceWithCoveredWatcher(entry: WorkingTreeWatcherEntry): void {
+		const previous = entry.watcher;
+		let created: CreatedWorkingTreeWatcher | undefined;
+		try {
+			created = this.createWorkingTreeWatcher(entry.session.repoPath, entry.onEvent, workingTreeExcludes, true);
+			if (created == null) return;
+		} catch {
+			return;
+		}
+
+		entry.watcher = created.watcher;
+		entry.delegation = created.delegation;
+		entry.awaitingStartAck = created.awaitingStartAck;
+		entry.starting = created.awaitingStartAck || created.delegation != null;
+		previous?.dispose();
+		this.reconcileWorkingTreeLifecycle(entry, created.reliability, { initial: true, rescan: !entry.starting });
+		this.refreshIgnorePruning(entry);
+	}
+
+	private reconcileWorkingTreeLifecycle(
 		entry: WorkingTreeWatcherEntry,
 		state: FileWatcherReliability,
-		initial?: boolean,
+		options?: { initial?: boolean; rescan?: boolean },
 	): void {
-		const previous = entry.reliability;
-		if (previous === state) return;
-
+		const unavailable = state === 'unwatchable';
+		const availabilityChanged = !options?.initial && unavailable !== (entry.reliability === 'unwatchable');
+		const delegation = entry.delegation;
 		entry.reliability = state;
-		this.updateWorkingTreePollTarget(entry);
+		if (unavailable && (delegation == null || !this.trackedPruning)) {
+			entry.awaitingStartAck = false;
+		}
 
-		if ((state === 'unwatchable') === (previous === 'unwatchable')) return;
+		if (availabilityChanged && delegation != null) {
+			if (unavailable) {
+				entry.generation++;
+				if (entry.starting) {
+					delegation.verified = false;
+				}
+			} else {
+				this.refreshWorkingTreeFilter(entry.session.repoPath, 'recovery');
+			}
+		}
 
-		// The watch went down or came back: whatever changed meanwhile went unseen. This rescan stands in for a start still
-		// owed, which a provider that lost the watch may never report
-		if (!initial) {
+		const rulesVerified = delegation?.verified !== false;
+		const startupReady = entry.starting && !unavailable && !entry.awaitingStartAck && rulesVerified;
+		const reconcileAvailability =
+			availabilityChanged && (unavailable || (rulesVerified && !(this.trackedPruning && delegation != null)));
+		if (startupReady || (availabilityChanged && unavailable && delegation == null)) {
 			entry.starting = false;
+		}
+
+		this.updateWorkingTreePollTarget(entry);
+		if (startupReady || reconcileAvailability || options?.rescan) {
 			entry.session.pushWorkingTreeChanges([], true);
 		}
+
 		const record = this.sessionMap.get(entry.session.repoPath);
 		if (record != null) {
 			this.updateWatchMode(record);
@@ -928,9 +1232,9 @@ export class RepositoryWatchService implements UnifiedDisposable {
 	private updateWorkingTreePollTarget(entry: WorkingTreeWatcherEntry): void {
 		const poller = this.poller;
 		const getFingerprint = poller?.options.getWorkingTreeFingerprint;
-		if (poller == null || getFingerprint == null) return;
+		if (poller == null) return;
 
-		if (entry.reliability === 'reliable') {
+		if (entry.reliability === 'reliable' || (getFingerprint == null && entry.watcher != null)) {
 			if (entry.pollTarget != null) {
 				poller.delete(entry.pollTarget);
 				entry.pollTarget = undefined;
@@ -943,6 +1247,13 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		let last: string | undefined;
 		const target: PollTarget = {
 			poll: async (): Promise<void> => {
+				if (entry.pollTarget !== target) return;
+
+				if (entry.watcher == null) {
+					this.placeFallbackWorkingTreeWatcher(entry);
+				}
+				if (getFingerprint == null || entry.pollTarget !== target) return;
+
 				let fingerprint: string | undefined;
 				try {
 					fingerprint = await getFingerprint(repoPath);
@@ -964,7 +1275,7 @@ export class RepositoryWatchService implements UnifiedDisposable {
 	}
 
 	private canPruneIgnoredDirectories(): boolean {
-		return this.provider.supportsExcludes === true && this.getIgnoredDirectories != null;
+		return !this.trackedPruning && this.provider.supportsExcludes === true && this.getIgnoredDirectories != null;
 	}
 
 	/**
@@ -973,11 +1284,8 @@ export class RepositoryWatchService implements UnifiedDisposable {
 	 * file in a watched directory (a root `.env`, `src/debug.log`) triggers nothing.
 	 */
 	private onIgnoredEvent(entry: WorkingTreeWatcherEntry, filter: GitIgnoreFilter, relativePath: string): void {
-		// A refresh is already pending and reads the whole set; keep a flood of these events at two field checks
 		if (entry.refreshTimer != null || entry.rereadQueued) return;
 
-		// The outermost ignored directory above the path — the one a read would prune. Keyed on it (not the immediate
-		// parent), so a directory git won't prune costs one read however many subdirectories it has
 		let ignoredDir: string | undefined;
 		for (let slash = relativePath.indexOf('/'); slash !== -1; slash = relativePath.indexOf('/', slash + 1)) {
 			const dir = relativePath.slice(0, slash);
@@ -992,67 +1300,96 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		entry.unpruned ??= new Set();
 		entry.unpruned.add(ignoredDir);
 
-		// Ignore rules didn't change, so a read in flight stays valid (no generation bump), but it may predate the
-		// directory
 		if (entry.reading) {
 			entry.rereadQueued = true;
 			return;
 		}
 
-		this.armIgnoredDirectoriesRefresh(entry);
+		this.armIgnorePruningRefresh(entry);
 	}
 
-	/** Re-reads the git-ignored directories once ignore rules stop changing (trailing debounce, one timer per repo) */
-	private scheduleIgnoredDirectoriesRefresh(entry: WorkingTreeWatcherEntry): void {
-		// Read under the old rules, so a restart must read again even if the watcher stops before this re-read lands
+	private scheduleIgnorePruningRefresh(
+		entry: WorkingTreeWatcherEntry,
+		reason: Exclude<GitIgnoreRefreshReason, 'initial'>,
+	): void {
 		if (entry.filter != null) {
 			this.keptIgnoredDirectories.delete(entry.filter);
 		}
-		if (!this.canPruneIgnoredDirectories()) return;
+		if (entry.delegation == null && (entry.ignoreCheck != null || !this.canPruneIgnoredDirectories())) return;
 
-		// A read already in flight is now stale, and a directory git wouldn't prune may be prunable now
+		const delegation = entry.delegation;
+		if (delegation != null) {
+			if (entry.starting) {
+				delegation.verified = false;
+			}
+			if (
+				delegation.pendingRefresh == null ||
+				delegation.pendingRefresh === 'worktree' ||
+				reason === 'recovery'
+			) {
+				delegation.pendingRefresh = reason;
+			}
+		}
+
 		entry.generation++;
 		entry.unprunable = undefined;
 		clearTimeout(entry.refreshTimer);
-		this.armIgnoredDirectoriesRefresh(entry);
+		this.armIgnorePruningRefresh(entry);
 	}
 
-	private armIgnoredDirectoriesRefresh(entry: WorkingTreeWatcherEntry): void {
+	private armIgnorePruningRefresh(entry: WorkingTreeWatcherEntry): void {
 		entry.refreshTimer = setTimeout(() => {
 			entry.refreshTimer = undefined;
 			const repoPath = entry.session.repoPath;
 			if (this.wtWatchers.get(repoPath) !== entry) return;
 
-			if (entry.reading) {
-				entry.rereadQueued = true;
-				return;
-			}
-
-			void this.refreshIgnoredDirectories(entry, repoPath);
-		}, ignoredDirectoriesRefreshDelayMs);
+			this.refreshIgnorePruning(entry);
+		}, ignorePruningRefreshDelayMs);
 	}
 
-	/** Single-flight: reads the git-ignored directories and, when they changed, swaps in a watcher excluding them */
-	private async refreshIgnoredDirectories(entry: WorkingTreeWatcherEntry, repoPath: string): Promise<void> {
-		if (this.getIgnoredDirectories == null) return;
+	private refreshIgnorePruning(entry: WorkingTreeWatcherEntry): void {
+		if (this.wtWatchers.get(entry.session.repoPath) !== entry) return;
+
+		const delegation = entry.delegation;
+		if (delegation != null) {
+			if (this.trackedPruning && delegation.initialApplied && entry.awaitingStartAck) return;
+
+			if (!delegation.refreshing && (!delegation.initialApplied || entry.reliability !== 'unwatchable')) {
+				void this.refreshDelegatedIgnores(entry, delegation);
+			}
+			return;
+		}
+
+		if (entry.watcher == null || entry.ignoreCheck != null || !this.canPruneIgnoredDirectories()) {
+			return;
+		}
+		if (entry.reading) {
+			entry.rereadQueued = true;
+			return;
+		}
+
+		void this.refreshIgnoredDirectories(entry);
+	}
+
+	private async refreshIgnoredDirectories(entry: WorkingTreeWatcherEntry): Promise<void> {
+		const getIgnoredDirectories = this.getIgnoredDirectories;
+		if (getIgnoredDirectories == null) return;
 
 		entry.reading = true;
 		try {
 			const generation = entry.generation;
-			// The unpruned directories seen so far; any seen during the read wait for the next one
 			const unpruned = entry.unpruned?.size ? [...entry.unpruned] : undefined;
 
 			let directories: readonly string[] | undefined;
 			try {
-				directories = await this.getIgnoredDirectories(repoPath);
+				directories = await getIgnoredDirectories(entry.session.repoPath);
 			} catch {
-				// Keep what the watcher has; the next ignore-rule change reads again
 				directories = undefined;
 			}
 
 			if (entry.generation === generation) {
 				if (directories != null) {
-					this.swapWorkingTreeWatcher(entry, repoPath, directories);
+					this.swapWorkingTreeWatcher(entry, directories);
 					if (entry.filter != null) {
 						this.keptIgnoredDirectories.set(entry.filter, directories);
 					}
@@ -1063,14 +1400,132 @@ export class RepositoryWatchService implements UnifiedDisposable {
 			}
 		} finally {
 			entry.reading = false;
-		}
 
-		if (entry.rereadQueued) {
-			entry.rereadQueued = false;
-			if (this.wtWatchers.get(repoPath) === entry) {
-				void this.refreshIgnoredDirectories(entry, repoPath);
+			if (entry.rereadQueued) {
+				entry.rereadQueued = false;
+				if (entry.refreshTimer == null && this.wtWatchers.get(entry.session.repoPath) === entry) {
+					this.refreshIgnorePruning(entry);
+				}
 			}
 		}
+	}
+
+	private async refreshDelegatedIgnores(
+		entry: WorkingTreeWatcherEntry,
+		delegation: GitIgnoreDelegation,
+	): Promise<void> {
+		const repoPath = entry.session.repoPath;
+		const generation = entry.generation;
+		const initial = !delegation.initialApplied;
+		const verifyingStartup = !initial && !delegation.verified;
+		const reason = initial ? 'initial' : verifyingStartup ? 'recovery' : (delegation.pendingRefresh ?? 'worktree');
+		delegation.refreshing = true;
+
+		try {
+			const record = this.sessionMap.get(repoPath);
+			const refreshConfig = verifyingStartup || (this.trackedPruning && reason !== 'worktree');
+			const reloadAfterRead =
+				refreshConfig && (initial || verifyingStartup || !entry.filter?.canInvalidateConfig);
+			let inputs: GitIgnoreWatchInputs | undefined;
+			try {
+				if (record != null) {
+					inputs = await this.getGitIgnoreWatchInputs?.(repoPath, record.gitDir, {
+						refreshConfig: reloadAfterRead,
+					});
+				}
+			} finally {
+				if (refreshConfig && entry.generation === generation && entry.delegation === delegation) {
+					await (reloadAfterRead ? entry.filter?.refresh() : entry.filter?.ready());
+				}
+			}
+			if (entry.generation !== generation || entry.delegation !== delegation) return;
+			if (
+				inputs == null ||
+				(this.trackedPruning &&
+					(!Array.isArray(inputs.protectedPaths) || !Array.isArray(inputs.configWatchPaths)))
+			) {
+				this.relinquishIgnoreDelegation(entry);
+				return;
+			}
+
+			try {
+				await delegation.watcher.refreshGitIgnores(reason, inputs);
+			} catch {
+				if (entry.delegation === delegation && this.wtWatchers.get(repoPath) === entry) {
+					this.relinquishIgnoreDelegation(entry);
+				}
+				return;
+			}
+			if (entry.delegation !== delegation || this.wtWatchers.get(repoPath) !== entry) return;
+			if (initial) {
+				delegation.initialApplied = true;
+				return;
+			}
+
+			await entry.filter?.ready().catch(() => undefined);
+			if (entry.generation !== generation || entry.delegation !== delegation) return;
+
+			delegation.verified = true;
+			this.reconcileWorkingTreeLifecycle(entry, entry.reliability, {
+				rescan: !verifyingStartup && !entry.starting,
+			});
+		} catch {
+			if (
+				entry.generation === generation &&
+				this.wtWatchers.get(repoPath) === entry &&
+				entry.delegation === delegation
+			) {
+				this.relinquishIgnoreDelegation(entry);
+			}
+		} finally {
+			delegation.refreshing = false;
+			if (entry.generation === generation) {
+				delegation.pendingRefresh = undefined;
+			}
+			if (
+				entry.delegation === delegation &&
+				this.wtWatchers.get(repoPath) === entry &&
+				entry.refreshTimer == null &&
+				(delegation.pendingRefresh != null || (delegation.initialApplied && !delegation.verified))
+			) {
+				this.refreshIgnorePruning(entry);
+			}
+		}
+	}
+
+	private relinquishIgnoreDelegation(entry: WorkingTreeWatcherEntry): void {
+		const delegation = entry.delegation;
+		if (delegation == null) return;
+
+		entry.delegation = undefined;
+		entry.watcher = undefined;
+		entry.starting = false;
+		entry.awaitingStartAck = false;
+		entry.generation++;
+		clearTimeout(entry.refreshTimer);
+		entry.refreshTimer = undefined;
+		delegation.watcher.dispose();
+
+		this.placeFallbackWorkingTreeWatcher(entry, true);
+	}
+
+	private placeFallbackWorkingTreeWatcher(entry: WorkingTreeWatcherEntry, withdrawing = false): void {
+		let created: CreatedWorkingTreeWatcher;
+		try {
+			created = this.createWorkingTreeWatcher(entry.session.repoPath, entry.onEvent, workingTreeExcludes);
+		} catch {
+			this.reconcileWorkingTreeLifecycle(entry, 'unwatchable', { initial: true, rescan: withdrawing });
+			return;
+		}
+
+		entry.watcher = created.watcher;
+		entry.awaitingStartAck = created.awaitingStartAck;
+		entry.starting = created.awaitingStartAck;
+		this.reconcileWorkingTreeLifecycle(entry, created.reliability, {
+			initial: true,
+			rescan: !entry.starting || created.reliability === 'unwatchable',
+		});
+		this.refreshIgnorePruning(entry);
 	}
 
 	/**
@@ -1091,46 +1546,47 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		}
 	}
 
-	private swapWorkingTreeWatcher(
-		entry: WorkingTreeWatcherEntry,
-		repoPath: string,
-		directories: readonly string[],
-	): void {
+	private swapWorkingTreeWatcher(entry: WorkingTreeWatcherEntry, directories: readonly string[]): void {
 		const previous = entry.ignoredDirectories;
 		if (previous.length === directories.length && previous.every(d => directories.includes(d))) return;
 
-		// New first, then the old one: the overlap can repeat an event (the session coalesces them), but never loses one.
-		// A provider that places its watch asynchronously leaves a gap until it goes live, which its `onDidStart` rescans
-		let created: { watcher: FileWatcher; reliability: FileWatcherReliability; starting: boolean };
+		let created: CreatedWorkingTreeWatcher;
 		try {
-			created = this.createWorkingTreeWatcher(repoPath, entry.onEvent, [...workingTreeExcludes, ...directories]);
+			created = this.createWorkingTreeWatcher(entry.session.repoPath, entry.onEvent, [
+				...workingTreeExcludes,
+				...directories,
+			]);
 		} catch {
 			return;
 		}
 
 		const previousWatcher = entry.watcher;
 		entry.watcher = created.watcher;
-		// The replacement owes its own start
-		entry.starting = created.starting;
+		entry.awaitingStartAck = created.awaitingStartAck;
+		entry.starting = created.awaitingStartAck;
 		entry.ignoredDirectories = directories;
-		previousWatcher.dispose();
-		this.setWorkingTreeReliability(entry, created.reliability);
-
-		// Files in a directory that is watched again changed while nothing was looking. A directory still covered by
-		// a surviving ancestor entry isn't watched again.
-		if (previous.some(d => !directories.some(n => n === d || d.startsWith(`${n}/`)))) {
-			entry.session.pushWorkingTreeChanges([], true);
-		}
+		previousWatcher?.dispose();
+		this.reconcileWorkingTreeLifecycle(entry, created.reliability, {
+			rescan: previous.some(d => !directories.some(n => n === d || d.startsWith(`${n}/`))),
+		});
 	}
 
-	private refreshWorkingTreeFilter(repoPath: string): void {
+	private refreshWorkingTreeFilter(repoPath: string, reason: 'metadata' | 'recovery' = 'metadata'): void {
 		const entry = this.wtWatchers.get(repoPath);
 		if (entry == null) return;
 
+		this.invalidateIgnoreCheck(entry);
 		if (entry.filter != null) {
-			void entry.filter.refresh();
+			this.reloadIgnoreFilter(entry.filter, entry.delegation != null);
 		}
-		this.scheduleIgnoredDirectoriesRefresh(entry);
+		this.scheduleIgnorePruningRefresh(entry, reason);
+	}
+
+	private reloadIgnoreFilter(filter: GitIgnoreFilter, delegatedConfigChange: boolean): void {
+		const configChanged = delegatedConfigChange && this.trackedPruning;
+		if (configChanged && !filter.canInvalidateConfig) return;
+
+		void filter.refresh({ configChanged: configChanged });
 	}
 
 	private disposeSessionRecord(record: SessionRecord): void {
@@ -1141,17 +1597,4 @@ export class RepositoryWatchService implements UnifiedDisposable {
 		this.updateWatchMode(record);
 		record.session.dispose();
 	}
-}
-
-function filterWorkingTreePaths(absolutePaths: string[], repoPath: string, filter: GitIgnoreFilter): string[] {
-	const result: string[] = [];
-	for (const p of absolutePaths) {
-		if (!isDescendant(p, repoPath)) continue;
-
-		const relativePath = relative(repoPath, p);
-		if (!filter.isIgnored(relativePath)) {
-			result.push(p);
-		}
-	}
-	return result;
 }

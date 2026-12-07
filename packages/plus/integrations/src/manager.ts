@@ -60,6 +60,28 @@ import type {
 	BitbucketServerPullRequestWriteTargetResult,
 } from './models/bitbucketServerPullRequestWrites.js';
 import type {
+	GitLabIssueCreateOptions,
+	GitLabIssueCreateOptionsResult,
+	GitLabIssueDeleteOptions,
+	GitLabIssueWriteAddress,
+	GitLabIssueWriteOptions,
+	GitLabIssueWriteOptionsResult,
+	GitLabIssueWriteResult,
+	GitLabIssueWriteTargetOptions,
+	GitLabIssueWriteTargetResult,
+} from './models/gitlabIssueWrites.js';
+import type {
+	GitLabMergeRequestCreateOptions,
+	GitLabMergeRequestCreateOptionsResult,
+	GitLabMergeRequestDeleteOptions,
+	GitLabMergeRequestWriteAddress,
+	GitLabMergeRequestWriteOptions,
+	GitLabMergeRequestWriteOptionsResult,
+	GitLabMergeRequestWriteResult,
+	GitLabMergeRequestWriteTargetOptions,
+	GitLabMergeRequestWriteTargetResult,
+} from './models/gitlabMergeRequestWrites.js';
+import type {
 	CaptureRelationshipCurrency,
 	IssueRelationshipsOptions,
 	IssueRelationshipsResult,
@@ -1343,6 +1365,28 @@ export interface IntegrationManager {
 	writeWorkItem(options: WorkItemWriteOptions): Promise<WorkItemWriteResult>;
 	resolveWorkItemWriteTarget(options: WorkItemWriteTargetOptions): Promise<WorkItemWriteTargetResult>;
 	deleteWorkItem(options: WorkItemDeleteOptions): Promise<WorkItemDeleteResult>;
+
+	getGitLabIssueCreateOptions(options: GitLabIssueCreateOptions): Promise<GitLabIssueCreateOptionsResult>;
+	getGitLabIssueWriteOptions(options: GitLabIssueWriteAddress): Promise<GitLabIssueWriteOptionsResult>;
+	resolveGitLabIssueWriteTarget(options: GitLabIssueWriteTargetOptions): Promise<GitLabIssueWriteTargetResult>;
+	writeGitLabIssue(options: GitLabIssueWriteOptions): Promise<GitLabIssueWriteResult>;
+	deleteGitLabIssue(options: GitLabIssueDeleteOptions): Promise<GitLabIssueWriteResult>;
+
+	getGitLabMergeRequestCreateOptions(
+		options: GitLabMergeRequestCreateOptions,
+	): Promise<GitLabMergeRequestCreateOptionsResult>;
+	getGitLabMergeRequestWriteOptions(
+		options: GitLabMergeRequestWriteAddress,
+	): Promise<GitLabMergeRequestWriteOptionsResult>;
+	resolveGitLabMergeRequestWriteTarget(
+		options: GitLabMergeRequestWriteTargetOptions,
+	): Promise<GitLabMergeRequestWriteTargetResult>;
+	/**
+	 * Creates, edits, closes, reopens or merges a GitLab.com merge request. A merge lands directly or joins the
+	 * project's merge train, as `expectedExecution` pins; `applied: 'maybe'` is never retried by Core.
+	 */
+	writeGitLabMergeRequest(options: GitLabMergeRequestWriteOptions): Promise<GitLabMergeRequestWriteResult>;
+	deleteGitLabMergeRequest(options: GitLabMergeRequestDeleteOptions): Promise<GitLabMergeRequestWriteResult>;
 
 	getIssueTrackerCreateOptions(options: IssueTrackerCreateOptions): Promise<IssueTrackerCreateOptionsResult>;
 	getIssueTrackerIssueWriteOptions(

@@ -218,6 +218,7 @@ export interface RowRenderContext {
 	 *  itself so it's NEARER than the row's own `commit.contextData` and wins there. */
 	avatarContextData?: string;
 	isSelected: boolean;
+	isSelectionContinued: boolean;
 	/** This row is the one a jump just landed on, and its announcing flash is playing. Bound to the ROW
 	 *  rather than read off `.is-selected` at animation time, so a selection that moves during the 700ms
 	 *  can't inherit a wash it didn't earn. */
@@ -241,8 +242,10 @@ export interface RowRenderContext {
 	foldContent?: readonly TemplateResult[];
 	/** Ref chips for this row (inline at the head of the first content column). */
 	refsContent?: readonly TemplateResult[];
-	/** Adornments slotted before the message (e.g. lane-collapse chevron, stack chip). */
 	messageAdornments?: readonly TemplateResult[];
+	authorAdornments?: readonly TemplateResult[];
+	authorLeadAdornments?: readonly TemplateResult[];
+	reserveAuthorLead?: boolean;
 	adornmentLabel?: string;
 	formatDate?: (date: number) => string;
 	showMessageBody?: boolean;
@@ -317,24 +320,6 @@ function cachedInitials(name: string): string {
 	return value;
 }
 
-/** The on-row row-marker indicator: a colored VERTICAL BAR pinned at the left edge of the graph column
- *  (`--row-graph-left`), rendered as a direct child of the row (a sibling of the anchor rail), NOT a member
- *  of the row-action strip. One bar carries every role the row plays — so a row that is HEAD *and* its
- *  (in-sync) upstream splits the bar into equal role-colored segments (top→bottom in spec order), not two
- *  stacked pins. Also how a peer worktree's WIP row gets its rail (HEAD / upstream / merge-target rows are
- *  the sha-matched cases; the peer-WIP role is a kind + identity test instead — see `secondaryWipRoles`).
- *  A muted connector band (`gl-graph__row-marker-connector`) runs from the bar across to the row's
- *  node dot to tie the indicator to its commit (see graph.scss for the `--row-lane-lead + --row-lane-x` math).
- *
- *  At REST it's a thin (~0.3rem) colored bar. It EXPANDS rightward over the lanes into a role-COLORED pill
- *  (each segment filled with its role color + knockout text), a bold continuation of the bar, on ONE PURE-CSS
- *  trigger (no JS, nothing on the scroll path — see graph.scss): hovering the indicator, which holds the pill
- *  open. Row hover and selection deliberately do NOT expand it — both are ambient, so expanding on either put
- *  unrequested motion over the lane art on every pass. `gl-graph__row-marker-hit` is a transparent sibling
- *  widening that target across the connector band (stopping short of the node); it's separate from the rail
- *  because the rail must stay shrink-to-fit for the pill to expand. All state is CSS.
- *
- *  Decorative: the roles ride the row's `aria-label`, so this stays out of the a11y tree. */
 function renderRowMarkerRail(
 	roles: number,
 	targetName: string | undefined,
@@ -483,12 +468,39 @@ function renderAvatar(
 			>`;
 }
 
-/** The author avatar + name (expanded author cell). No per-cell tooltip — the full-row rich
- *  hover covers author/email/date/sha/message details. At the column's min width the name can't fit,
- *  so drop it and show just the avatar (forced on even in avatar node-mode) as the identity cue. */
+function renderAuthorLead(ctx: RowRenderContext): TemplateResult | typeof nothing {
+	if (ctx.authorLeadAdornments?.length) {
+		return html`<span class="gl-graph__author-lead">${ctx.authorLeadAdornments}</span>`;
+	}
+	return ctx.reserveAuthorLead ? html`<span class="gl-graph__author-lead"></span>` : nothing;
+}
+
 function renderAuthor(row: ProcessedGraphRow, ctx: RowRenderContext, atMinWidth: boolean): TemplateResult {
-	if (atMinWidth) return html`${renderAvatar(row, ctx, true)}`;
-	return html`${renderAvatar(row, ctx)}<span class="gl-graph__author">${ctx.commit.author}</span>`;
+	const trailing = ctx.authorAdornments?.length ? ctx.authorAdornments : undefined;
+	if (trailing == null && !ctx.authorLeadAdornments?.length) {
+		if (ctx.reserveAuthorLead) {
+			if (atMinWidth) return html`<span class="gl-graph__author-lead"></span>${renderAvatar(row, ctx, true)}`;
+			return html`<span class="gl-graph__author-lead"></span>${renderAvatar(row, ctx)}<span
+					class="gl-graph__author"
+					>${ctx.commit.author}</span
+				>`;
+		}
+		if (atMinWidth) return html`${renderAvatar(row, ctx, true)}`;
+		return html`${renderAvatar(row, ctx)}<span class="gl-graph__author">${ctx.commit.author}</span>`;
+	}
+
+	const lead = renderAuthorLead(ctx);
+	if (trailing == null) {
+		if (atMinWidth) return html`${lead}${renderAvatar(row, ctx, true)}`;
+		return html`${lead}${renderAvatar(row, ctx)}<span class="gl-graph__author">${ctx.commit.author}</span>`;
+	}
+
+	if (atMinWidth) {
+		return html`${lead}${renderAvatar(row, ctx, true)}<span class="gl-graph__author-adornments">${trailing}</span>`;
+	}
+	return html`${lead}${renderAvatar(row, ctx)}<span class="gl-graph__author gl-graph__author--adorned"
+			>${ctx.commit.author}</span
+		><span class="gl-graph__author-adornments">${trailing}</span>`;
 }
 
 // Simplified inline markup for commit messages: `code`, **bold**, *italic* / _italic_. Deliberately
@@ -880,10 +892,25 @@ function renderZoneContent(
 	}
 }
 
-// Compact 2-line layout: the avatar spans BOTH lines (left, vertically centered); line 1 = adornments
-// + message; line 2 = inline refs, then sha (monospace, left edge) · author, with the date pushed to
-// the right edge. Workdir rows have no author/date/sha, so line 2 is their inline refs (WIP pills) or
-// omitted entirely if there are none.
+function renderListAdornedMeta(ctx: RowRenderContext, relativeDate: string | undefined): TemplateResult {
+	if (!ctx.authorAdornments?.length && !ctx.authorLeadAdornments?.length) {
+		return html`<span class="gl-graph__sha">${ctx.commit.shortSha}</span>
+			<span class="gl-graph__author-lead"></span>
+			<span class="gl-graph__author">${ctx.commit.author}</span>
+			<span class="gl-graph__date gl-graph__list-date">${relativeDate ?? ''}</span>`;
+	}
+
+	return html`<span class="gl-graph__sha">${ctx.commit.shortSha}</span>
+		${renderAuthorLead(ctx)}
+		<span class="gl-graph__author">${ctx.commit.author}</span>
+		${
+			ctx.authorAdornments?.length
+				? html`<span class="gl-graph__author-adornments">${ctx.authorAdornments}</span>`
+				: nothing
+		}
+		<span class="gl-graph__date gl-graph__list-date">${relativeDate ?? ''}</span>`;
+}
+
 function renderListBody(
 	row: ProcessedGraphRow,
 	ctx: RowRenderContext,
@@ -892,13 +919,13 @@ function renderListBody(
 	relativeDate: string | undefined,
 ): TemplateResult {
 	const isWorkdir = row.kind === 'workdir';
-	// Line 2 carries the branch/WIP pills FIRST, then the commit metadata (sha · author … date). Workdir
-	// rows have no sha/author/date, so line 2 is just their WIP pills. Line 1 is the message alone.
 	const meta = isWorkdir
 		? nothing
-		: html`<span class="gl-graph__sha">${ctx.commit.shortSha}</span>
-				<span class="gl-graph__author">${ctx.commit.author}</span>
-				<span class="gl-graph__date gl-graph__list-date">${relativeDate ?? ''}</span>`;
+		: ctx.authorAdornments?.length || ctx.authorLeadAdornments?.length || ctx.reserveAuthorLead
+			? renderListAdornedMeta(ctx, relativeDate)
+			: html`<span class="gl-graph__sha">${ctx.commit.shortSha}</span>
+					<span class="gl-graph__author">${ctx.commit.author}</span>
+					<span class="gl-graph__date gl-graph__list-date">${relativeDate ?? ''}</span>`;
 	const line2 =
 		!isWorkdir || inlineRefs !== nothing
 			? html`<div class="gl-graph__list-line2">${inlineRefs}${meta}</div>`
@@ -1294,10 +1321,7 @@ export function renderRow(row: ProcessedGraphRow, ctx: RowRenderContext): Templa
 			: inlineClipped
 				? ctx.inlineGutterWidth
 				: inlineFit;
-	// PER-ROW fade gates (grouped only): the host's global gates describe a uniformly-scrolled column;
-	// grouped rows have their OWN hidden-content facts — fade left only when this row actually has lane
-	// content left of the offset, fade right only when its content is clipped at the cap. Inline vars win
-	// over the host globals; column rows don't set them (their offset is live, the globals track it).
+	// KEEP: inline, so a grouped row's own fade gates outrank the column-wide ones the virtualizer's classes set.
 	let groupedFades: StyleInfo | undefined;
 	if (ctx.graphPlacement === 'grouped') {
 		const offset = ctx.laneOffset ?? 0;
@@ -1334,14 +1358,13 @@ export function renderRow(row: ProcessedGraphRow, ctx: RowRenderContext): Templa
 			? renderInlineRefs(row, refs)
 			: nothing;
 
-	// String concatenation (not array+filter+join) — this runs for every visible row on every
-	// render; avoid the two intermediate array allocations on the hot path.
+	// KEEP: string concatenation, not array+join; this runs for every visible row on every render.
 	let rowClasses = 'gl-graph__row';
 	if (ctx.style === 'list') {
 		rowClasses += ' is-list';
 	}
 	if (ctx.isSelected) {
-		rowClasses += ' is-selected';
+		rowClasses += ctx.isSelectionContinued ? ' is-selected is-selected-continued' : ' is-selected';
 	}
 	if (ctx.isLandingFlash) {
 		rowClasses += ' is-landing-flash';

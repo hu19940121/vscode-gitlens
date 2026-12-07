@@ -114,6 +114,32 @@ import type {
 	BitbucketServerPullRequestWriteTargetResult,
 } from './models/bitbucketServerPullRequestWrites.js';
 import type { GitHostIntegration } from './models/gitHostIntegration.js';
+import type {
+	GitLabIssueCreateOptions,
+	GitLabIssueCreateOptionsResult,
+	GitLabIssueDeleteOptions,
+	GitLabIssueWriteAddress,
+	GitLabIssueWriteFailure,
+	GitLabIssueWriteOptions,
+	GitLabIssueWriteOptionsResult,
+	GitLabIssueWriteResult,
+	GitLabIssueWriteScope,
+	GitLabIssueWriteTargetOptions,
+	GitLabIssueWriteTargetResult,
+} from './models/gitlabIssueWrites.js';
+import { gitLabIssueWriteBaseUrl, isGitLabDecimalId } from './models/gitlabIssueWrites.js';
+import type {
+	GitLabMergeRequestCreateOptions,
+	GitLabMergeRequestCreateOptionsResult,
+	GitLabMergeRequestDeleteOptions,
+	GitLabMergeRequestWriteAddress,
+	GitLabMergeRequestWriteOptions,
+	GitLabMergeRequestWriteOptionsResult,
+	GitLabMergeRequestWriteResult,
+	GitLabMergeRequestWriteScope,
+	GitLabMergeRequestWriteTargetOptions,
+	GitLabMergeRequestWriteTargetResult,
+} from './models/gitlabMergeRequestWrites.js';
 import type { Integration, IntegrationBase, IntegrationById } from './models/integration.js';
 import type {
 	CaptureRelationshipCurrency,
@@ -178,6 +204,12 @@ import {
 	isBitbucketServerPullRequestWrite,
 } from './providers/bitbucketServerPullRequestWrites.js';
 import type { GitHubEnterpriseIntegration, GitHubIntegration } from './providers/github.js';
+import type { GitLabIntegration, GitLabSelfHostedIntegration } from './providers/gitlab.js';
+import type { GitLabIssueWriter } from './providers/gitlab/issueWrites.js';
+import type { GitLabMergeRequestWriter } from './providers/gitlab/mergeRequestWrites.js';
+import { gitLabWriteFailure, toGitLabPreflightFailure } from './providers/gitlab/writeErrors.js';
+import type { GitLabWriteTransport } from './providers/gitlab/writeTransport.js';
+import type { JiraServerIntegration } from './providers/jira-server.js';
 import { toJiraIssueWriteFailure } from './providers/jiraIssueWriteErrors.js';
 import type { JiraIssueWriter } from './providers/jiraIssueWrites.js';
 import { isJiraWriteIdentifier } from './providers/jiraIssueWrites.js';
@@ -254,6 +286,7 @@ import {
 	convertRemoteProviderIdToIntegrationId,
 	getGitHubEnterprisePullRequestWriteOrigin,
 	getIntegrationIdForRemote,
+	getSelfManagedBaseUrl,
 	isCloudSelfManagedHostIntegrationId,
 	isGitCloudHostIntegrationId,
 	isGitSelfManagedHostIntegrationId,
@@ -270,6 +303,11 @@ export interface IntegrationConnectionChangeEvent extends ConnectionStateChangeE
 
 const maxSmallIntegerV8 = 2 ** 30 - 1; // Max number that can be stored in V8's smis (small integers)
 const resourceLookupTimeoutMs = 10 * 1000;
+
+type GitLabWriterFactories = {
+	issue: (transport: GitLabWriteTransport) => GitLabIssueWriter;
+	mergeRequest: (transport: GitLabWriteTransport) => GitLabMergeRequestWriter;
+};
 
 export class IntegrationService implements Disposable, IntegrationManager, RepositoryResolutionContext {
 	get onDidChange(): Event<ConfiguredIntegrationsChangeEvent> {
@@ -303,6 +341,7 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 		private readonly authenticationService: IntegrationAuthenticationService,
 		private readonly configuredIntegrationService: ConfiguredIntegrationService,
 		private readonly ctx: IntegrationServiceContext,
+		private readonly gitLabWriters?: GitLabWriterFactories,
 	) {
 		this._disposable = fromDisposables(
 			configuredIntegrationService.onWillChangeSession(({ integrationId, session, previousDomain }) => {
@@ -1989,45 +2028,192 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 			: undefined;
 	}
 
+	getGitLabIssueCreateOptions(options: GitLabIssueCreateOptions): Promise<GitLabIssueCreateOptionsResult> {
+		const input = { ...options };
+		return this.withGitLabIssueWriter(input, 'read', writer => writer.getCreateOptions(input));
+	}
+
+	getGitLabIssueWriteOptions(options: GitLabIssueWriteAddress): Promise<GitLabIssueWriteOptionsResult> {
+		const input = { ...options };
+		return this.withGitLabIssueWriter(input, 'read', writer => writer.getIssueOptions(input));
+	}
+
+	resolveGitLabIssueWriteTarget(options: GitLabIssueWriteTargetOptions): Promise<GitLabIssueWriteTargetResult> {
+		const input = { ...options };
+		return this.withGitLabIssueWriter(input, 'read', writer => writer.resolveTarget(input));
+	}
+
+	writeGitLabIssue(options: GitLabIssueWriteOptions): Promise<GitLabIssueWriteResult> {
+		const input = { ...options };
+		return this.withGitLabIssueWriter(input, 'write', writer => writer.write(input));
+	}
+
+	deleteGitLabIssue(options: GitLabIssueDeleteOptions): Promise<GitLabIssueWriteResult> {
+		const input = { ...options };
+		return this.withGitLabIssueWriter(input, 'write', writer => writer.delete(input));
+	}
+
+	private withGitLabIssueWriter<T>(
+		scope: GitLabIssueWriteScope,
+		access: 'read' | 'write',
+		run: (writer: GitLabIssueWriter) => Promise<T>,
+	): Promise<T | GitLabIssueWriteFailure> {
+		return this.withGitLabWriter(scope, access, this.gitLabWriters?.issue, run);
+	}
+
+	getGitLabMergeRequestCreateOptions(
+		options: GitLabMergeRequestCreateOptions,
+	): Promise<GitLabMergeRequestCreateOptionsResult> {
+		const input = { ...options };
+		return this.withGitLabMergeRequestWriter(input, 'read', writer => writer.getCreateOptions(input));
+	}
+
+	getGitLabMergeRequestWriteOptions(
+		options: GitLabMergeRequestWriteAddress,
+	): Promise<GitLabMergeRequestWriteOptionsResult> {
+		const input = { ...options };
+		return this.withGitLabMergeRequestWriter(input, 'read', writer => writer.getMergeRequestOptions(input));
+	}
+
+	resolveGitLabMergeRequestWriteTarget(
+		options: GitLabMergeRequestWriteTargetOptions,
+	): Promise<GitLabMergeRequestWriteTargetResult> {
+		const input = { ...options };
+		return this.withGitLabMergeRequestWriter(input, 'read', writer => writer.resolveTarget(input));
+	}
+
+	writeGitLabMergeRequest(options: GitLabMergeRequestWriteOptions): Promise<GitLabMergeRequestWriteResult> {
+		const input = { ...options };
+		return this.withGitLabMergeRequestWriter(input, 'write', writer => writer.write(input));
+	}
+
+	deleteGitLabMergeRequest(options: GitLabMergeRequestDeleteOptions): Promise<GitLabMergeRequestWriteResult> {
+		const input = { ...options };
+		return this.withGitLabMergeRequestWriter(input, 'write', writer => writer.delete(input));
+	}
+
+	private async withGitLabMergeRequestWriter<T>(
+		scope: GitLabMergeRequestWriteScope,
+		access: 'read' | 'write',
+		run: (writer: GitLabMergeRequestWriter) => Promise<T>,
+	): Promise<T | GitLabIssueWriteFailure> {
+		if (scope.providerId !== GitCloudHostIntegrationId.GitLab) {
+			return gitLabWriteFailure('unsupported');
+		}
+
+		return this.withGitLabWriter(scope, access, this.gitLabWriters?.mergeRequest, run);
+	}
+
+	private async withGitLabWriter<W, T>(
+		scope: GitLabIssueWriteScope,
+		access: 'read' | 'write',
+		create: ((transport: GitLabWriteTransport) => W) | undefined,
+		run: (writer: W) => Promise<T>,
+	): Promise<T | GitLabIssueWriteFailure> {
+		if (create == null) return gitLabWriteFailure('unsupported');
+
+		const providerId = scope.providerId;
+		if (
+			providerId !== GitCloudHostIntegrationId.GitLab &&
+			providerId !== GitSelfManagedHostIntegrationId.CloudGitLabSelfHosted
+		) {
+			return gitLabWriteFailure('unsupported');
+		}
+
+		const baseUrl = typeof scope.baseUrl === 'string' ? scope.baseUrl : '';
+		const selfManaged = providerId === GitSelfManagedHostIntegrationId.CloudGitLabSelfHosted;
+		if (
+			typeof scope.connectionId !== 'string' ||
+			!scope.connectionId ||
+			scope.connectionId.trim() !== scope.connectionId ||
+			(selfManaged
+				? !matchesInstallationOrigin(baseUrl, baseUrl) ||
+					baseUrl !== getSelfManagedBaseUrl(providerId, baseUrl) ||
+					hostFromDomain(baseUrl) === 'gitlab.com'
+				: baseUrl !== gitLabIssueWriteBaseUrl) ||
+			(scope.expectedAccountId !== undefined && !isGitLabDecimalId(scope.expectedAccountId))
+		) {
+			return gitLabWriteFailure('invalid-input');
+		}
+
+		try {
+			const selection = await this.configuredIntegrationService.captureConnectionSelection(
+				providerId,
+				scope.connectionId,
+			);
+			if (!selection?.isCurrent()) return gitLabWriteFailure('no-connection');
+
+			const domain = selection.connection.domain;
+			if (selfManaged && (!domain || !matchesInstallationOrigin(domain, baseUrl))) {
+				return gitLabWriteFailure('no-connection');
+			}
+
+			const integration = (await this.get(providerId, domain)) as
+				| GitLabIntegration
+				| GitLabSelfHostedIntegration
+				| undefined;
+			if (integration == null) return gitLabWriteFailure('no-connection');
+
+			const selected = await integration.getWriteTransport(scope, selection.connection, selection.isCurrent);
+			if (selected == null) return gitLabWriteFailure('no-connection');
+
+			const result = await run(create(selected.transport));
+			return access === 'read' && !(await selected.isCurrent()) ? gitLabWriteFailure('no-connection') : result;
+		} catch (ex) {
+			return toGitLabPreflightFailure(ex);
+		}
+	}
+
 	getIssueTrackerCreateOptions(options: IssueTrackerCreateOptions): Promise<IssueTrackerCreateOptionsResult> {
 		const input = { ...options };
-		return this.withJiraIssueWriter(input, writer => writer.getCreateOptions(input));
+		return this.withJiraIssueWriter(input, 'read', writer => writer.getCreateOptions(input));
 	}
 
 	getIssueTrackerIssueWriteOptions(
 		options: IssueTrackerIssueWriteOptions,
 	): Promise<IssueTrackerIssueWriteOptionsResult> {
 		const input = { ...options };
-		return this.withJiraIssueWriter(input, writer => writer.getIssueOptions(input));
+		return this.withJiraIssueWriter(input, 'read', writer => writer.getIssueOptions(input));
 	}
 
 	writeIssueTrackerIssue(options: IssueTrackerWriteOptions): Promise<IssueTrackerWriteResult> {
 		const input = { ...options };
-		return this.withJiraIssueWriter(input, writer => writer.write(input));
+		return this.withJiraIssueWriter(input, 'write', writer => writer.write(input));
 	}
 
 	deleteIssueTrackerIssue(options: IssueTrackerDeleteOptions): Promise<IssueTrackerWriteResult> {
 		const input = { ...options };
-		return this.withJiraIssueWriter(input, writer => writer.delete(input));
+		return this.withJiraIssueWriter(input, 'write', writer => writer.delete(input));
 	}
 
 	resolveIssueTrackerIssueWriteTarget(
 		options: IssueTrackerWriteTargetOptions,
 	): Promise<IssueTrackerWriteTargetResult> {
 		const input = { ...options };
-		return this.withJiraIssueWriter(input, writer => writer.resolveTarget(input));
+		return this.withJiraIssueWriter(input, 'read', writer => writer.resolveTarget(input));
 	}
 
 	private async withJiraIssueWriter<T>(
 		options: IssueTrackerWriteConnection,
+		access: 'read' | 'write',
 		callback: (writer: JiraIssueWriter) => Promise<T>,
 	): Promise<T | IssueTrackerWriteFailure> {
 		if (options.providerId == null) return { ok: false, reason: 'invalid-input', mutationDispatched: false };
-		if (options.providerId !== IssuesCloudHostIntegrationId.Jira) {
+		if (
+			options.providerId !== IssuesCloudHostIntegrationId.Jira &&
+			options.providerId !== IssuesSelfManagedHostIntegrationId.JiraServer
+		) {
 			return { ok: false, reason: 'unsupported', mutationDispatched: false };
 		}
+
+		const validConnectionId =
+			options.providerId === IssuesSelfManagedHostIntegrationId.JiraServer
+				? typeof options.connectionId === 'string' &&
+					options.connectionId.length !== 0 &&
+					options.connectionId.trim() === options.connectionId
+				: isJiraWriteIdentifier(options.connectionId);
 		if (
-			!isJiraWriteIdentifier(options.connectionId) ||
+			!validConnectionId ||
 			!isJiraWriteIdentifier(options.resourceId) ||
 			(options.expectedAccountId !== undefined && !isJiraWriteIdentifier(options.expectedAccountId))
 		) {
@@ -2035,6 +2221,39 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 		}
 
 		try {
+			if (options.providerId === IssuesSelfManagedHostIntegrationId.JiraServer) {
+				const selection = await this.configuredIntegrationService.captureConnectionSelection(
+					options.providerId,
+					options.connectionId,
+				);
+				if (selection?.connection.domain !== options.resourceId) {
+					return { ok: false, reason: 'no-connection', mutationDispatched: false };
+				}
+
+				const integration = (await this.get(options.providerId, options.resourceId)) as
+					| JiraServerIntegration
+					| undefined;
+				if (integration == null || !selection.isCurrent()) {
+					return { ok: false, reason: 'no-connection', mutationDispatched: false };
+				}
+
+				const session = await this.configuredIntegrationService.peekStoredSession(
+					options.providerId,
+					options.connectionId,
+					selection.connection.cloud,
+					options.resourceId,
+				);
+				if (session == null || session.cloud !== selection.connection.cloud) {
+					return { ok: false, reason: 'no-connection', mutationDispatched: false };
+				}
+
+				const { writer, isCurrent } = await integration.getIssueWriter(options, session, selection.isCurrent);
+				const result = await callback(writer);
+				return access === 'read' && !isCurrent()
+					? { ok: false, reason: 'no-connection', mutationDispatched: false }
+					: result;
+			}
+
 			if (
 				this.getConfigured(options.providerId, { cloud: true }).some(
 					connection => connection.id === options.connectionId,
@@ -3131,12 +3350,15 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 }
 
 /** Internal factory used by the GitLens host and integration tests that need the full service surface. */
-export function createIntegrationService(ctx: IntegrationServiceContext): IntegrationService {
+export function createIntegrationService(
+	ctx: IntegrationServiceContext,
+	gitLabWriters?: GitLabWriterFactories,
+): IntegrationService {
 	const configured = new ConfiguredIntegrationService(ctx);
 	const cloud = new CloudIntegrationService(ctx);
 	let service: IntegrationService;
 	const auth = new IntegrationAuthenticationService(configured, ctx, () => service, cloud);
-	service = new IntegrationService(auth, configured, ctx);
+	service = new IntegrationService(auth, configured, ctx, gitLabWriters);
 	void purgeRetiredIntegrationStorage(ctx, configured);
 	void purgeJiraDiscoveryStorage(ctx);
 	return service;

@@ -18,7 +18,7 @@ import { mapSettledBounded } from '@gitlens/utils/promise.js';
 import { maybeStopWatch } from '@gitlens/utils/stopwatch.js';
 import { equalsIgnoreCase } from '@gitlens/utils/string.js';
 import { joinUriPath, parseUri } from '@gitlens/utils/uri.js';
-import type { TokenWithInfo } from '../../authentication/models.js';
+import type { ProviderAuthenticationSession, TokenWithInfo } from '../../authentication/models.js';
 import type { IntegrationServiceContext } from '../../context.js';
 import {
 	AuthenticationError,
@@ -31,6 +31,7 @@ import {
 	RequestRateLimitError,
 	toRateLimitError,
 } from '../../errors.js';
+import type { GitLabIssueWriteScope } from '../../models/gitlabIssueWrites.js';
 import type { IssueEtagInclude, PullRequestEtagInclude } from '../../reads/etag.js';
 import { FailureBackoff } from '../../utils/failureBackoff.js';
 import type { ProviderApiConfig } from '../apiConfig.js';
@@ -60,6 +61,7 @@ import {
 	gitLabEtagFieldsMaxIids,
 	toGitLabMergeRequestState,
 } from './models.js';
+import { GitLabWriteTransport } from './writeTransport.js';
 
 // drop it as soon as we switch to @gitkraken/providers-api
 const gitlabUserIdPrefix = 'gid://gitlab/User/';
@@ -123,6 +125,15 @@ export class GitLabApi implements Disposable {
 
 	constructor(private readonly config: ProviderApiConfig) {
 		this._disposable = config.onConfigChanged?.(() => this.resetCaches());
+	}
+
+	getWriteTransport(
+		scope: GitLabIssueWriteScope,
+		session: ProviderAuthenticationSession,
+		isCurrent: () => Promise<boolean>,
+		isRetired: () => boolean,
+	): GitLabWriteTransport {
+		return new GitLabWriteTransport(this.config, scope, session, isCurrent, isRetired);
 	}
 
 	dispose(): void {

@@ -214,7 +214,7 @@ it with `page` + `hasMore` + `cursor?`. **No read throws for a provider-side fai
 | `sweepClosedPullRequests`    | `ProviderSweepResult`        | Same, pinned to `['closed','merged']`.                                                       |
 | `broadenIssues`              | `ProviderBroadenResult`      | Per-org fan-out for every visible issue, unfiltered by assignee.                             |
 | `resolveRepository`          | `ResolveRepositoryResult`    | Remote URL → canonical provider identity (the `gk repo resolve` equivalent).                 |
-| `getCurrentAccount`          | `CurrentAccountResult`       | Who a connection is signed in as; Jira Data Center refuses.                                  |
+| `getCurrentAccount`          | `CurrentAccountResult`       | Who a connection is signed in as.                                                            |
 | `getSupportedFilters`        | filter capability table      | Static, connection-free. See §7.                                                             |
 
 A provider that cannot serve a surface says so explicitly — a `kind: 'unsupported'` warning (§6) plus
@@ -984,7 +984,119 @@ An `ok: false` result contains a typed reason. GitHub can report inaccessible pr
 before the response was lost. For an Enterprise failure with `mutationDispatched: false`, Core stopped
 before sending a mutation.
 
-### Jira Cloud issue writes
+### GitLab issue writes
+
+For GitLab.com, use `providerId: GitCloudHostIntegrationId.GitLab` and
+`baseUrl: 'https://gitlab.com'`. For GitLab Self-Managed, use
+`providerId: GitSelfManagedHostIntegrationId.CloudGitLabSelfHosted` and the selected
+connection's installation URL with its scheme, port and path prefix if configured,
+for example `https://gitlab.example.com:8443/gitlab`. Omit the trailing slash and API
+suffix. Pass the selected `connectionId` in both cases.
+Discovery accepts a decimal project ID or the full,
+unencoded namespace and project path, such as `group/subgroup/project`. The output
+identifies the credential's GitLab account and the canonical project. Issue methods also
+return the issue's project-local `iid` and global `id` as decimal strings. When starting
+from a GraphQL issue read, extract the decimal ID from `gid://gitlab/Issue/<id>`.
+The same IID can identify different issues in two projects.
+
+| Method                          | Additional input and result                                                                                                                                                                                                                                                        |
+| ------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getGitLabIssueCreateOptions`   | Pass `project`. Returns the canonical project, supported creation fields, and `createCapability`.                                                                                                                                                                                  |
+| `getGitLabIssueWriteOptions`    | Pass `project`, `iid`, and the optional `expectedIssueId`. Returns the issue, editable fields, and capabilities for edit, close, reopen and delete.                                                                                                                                |
+| `resolveGitLabIssueWriteTarget` | Pass the same address. Use `intent: 'delete'` to check permission before showing confirmation.                                                                                                                                                                                     |
+| `writeGitLabIssue`              | Pass the canonical `projectId` and `expectedAccountId`. Use `action: 'create'` with `title` and optional `description`. Edit, close and reopen also take the canonical `iid` and `expectedIssueId`. Editing takes a title, a description, or both. An empty description clears it. |
+| `deleteGitLabIssue`             | After caller confirmation, pass `projectId`, `expectedAccountId`, `iid`, and `expectedIssueId`. Core verifies the selected account, target and delete permission again, then returns the pre-delete snapshot after GitLab acknowledges deletion.                                   |
+
+Pass the canonical `expectedProjectPath` with a mutation to reject a renamed or moved
+project. On Self-Managed installations, permanent deletion uses the Work Item API
+and requires its effective `deleteWorkItem` permission and a delete response that
+identifies the project. Edits and state changes use their own permission check.
+
+Core reads token scopes and the project's and issue's effective permissions with the
+selected credential. Project settings and the issue's current state also affect capability.
+Line-start slash commands in descriptions are refused because GitLab can execute them
+as other operations. Failures with `mutationDispatched: false` stopped before sending
+the write. An `applied: 'maybe'` failure requires reconciliation before another attempt.
+A `not-found` response can also mean GitLab hid a resource from the selected account.
+
+### GitLab.com merge request writes
+
+Use the same scope as GitLab.com issue writes. `project` and `projectId` always name the
+target project. A merge request is addressed by the target project, its project-local `iid`
+and its global `id`, all decimal strings. Writes may also pass `expectedProjectPath`, and
+a moved or renamed project then reports `conflict`.
+
+| Method                                 | Additional input and result                                                                                                                                                                                                                                                                                     |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `getGitLabMergeRequestCreateOptions`   | Pass `project` and, for a fork, `sourceProject`. Returns both canonical projects, the target's `defaultBranch`, creation fields, draft support and `createCapability`.                                                                                                                                          |
+| `getGitLabMergeRequestWriteOptions`    | Pass `project`, `iid`, and the optional `expectedMergeRequestId`. Returns the merge request, editable fields, and capabilities for edit, close, reopen, delete and merge. An open merge request carries the live `targetSha`.                                                                                   |
+| `resolveGitLabMergeRequestWriteTarget` | Pass the same address. `intent: 'delete'` checks permission before confirmation. `intent: 'merge'` also returns `merge`: the execution, merge method, squash state and source branch removal a merge would apply.                                                                                               |
+| `writeGitLabMergeRequest`              | Pass the canonical `projectId` and `expectedAccountId`. `action: 'create'` takes `sourceBranch`, `targetBranch`, `title`, and optional `description`, `sourceProjectId` and `draft`. Edit, close, reopen and merge take `iid` and `expectedMergeRequestId`. The result `status` names what GitLab acknowledged. |
+| `deleteGitLabMergeRequest`             | After caller confirmation, pass `projectId`, `expectedAccountId`, `iid`, and `expectedMergeRequestId`. GitLab lets project owners delete merge requests. Returns the pre-delete snapshot with `status: 'deleted'`.                                                                                              |
+
+A create is posted to the source project and names the target, verifies that both branches
+exist, and reports `conflict` with the open merge request GitLab already has between the
+two branches. Core looks for it among the first 100 open merge requests with those branch
+names; past that, GitLab's own refusal still reports `conflict`, without the merge request.
+GitLab enforces that uniqueness, so a create that ended with `applied: 'maybe'` can be
+checked by reading again. GitLab marks a draft by its title: `draft: true` adds the
+`Draft:` prefix, a title edit keeps the merge request's current draft state, and a title
+that would change it is refused as `invalid-input`.
+
+A title or description edit sends the `lock_version` GitLab reported with the merge request
+(GitLab 19.7 and later). An edit that raced another title, description or draft change
+reports `conflict`, and Core does not send it again. A response without `lock_version` is
+edited without that fence.
+
+A delete may pass `expectedState`, and a merge request in another state reports `conflict`.
+Core deletes conditionally on the `updated_at` it read. Anything GitLab records on the
+merge request after that read, such as a reopen, an edit or a comment, reports `conflict`
+and deletes nothing. GitLab reports `updated_at` to the millisecond, so the fence cannot
+tell apart an update recorded in the same millisecond as the one Core read; past that,
+GitLab's own check at delete time is the last one. Core does not delete a merge request
+whose `updated_at` it could not read as a timestamp with at least millisecond precision.
+
+A merge pins everything the caller approved: `expectedExecution`, `expectedMergeMethod`,
+`expectedRemovesSourceBranch`, `expectedSourceProjectId`, both branch names,
+`expectedSourceSha`, `expectedTargetSha` and `squash`. The project owns the merge method,
+and Core never chooses another. GitLab compares the source commit atomically. Core reads
+the target branch and its tip immediately before dispatch, and GitLab offers no atomic
+guard for them. The capability's `squash` says what the merge may pass: `required` takes
+`squash: true`, `unavailable` takes `false`, and `optional` takes either. A merge request
+already set to squash is `required`, because GitLab's merge endpoints cannot turn squashing
+off. A drifted source or target reports `source-changed` or `target-changed`, and any other
+drift reports `conflict`. `removesSourceBranch` is what the merge asks for: GitLab may keep
+a protected source branch, or one the merging user cannot delete.
+
+Core reports `merged` only when GitLab's receipt still names the approved source project,
+both branches and the source commit. A merge it cannot tie to them, including one it
+observes after GitLab answered `422`, is `applied: 'maybe'`.
+
+`execution: 'merge'` merges directly and returns `status: 'merged'`. On a project with
+merge trains, `execution` is `'train'`: Core adds the merge request to the train without
+auto-merge and returns `status: 'queued'` while the merge request stays open. Core never
+merges around a train, never schedules auto-merge, and never falls back from one execution
+to the other. A merge request that is already set to auto-merge, or that cannot join its
+train yet, reports merge as unavailable. A train answers the same `409` for a source commit
+that moved and for auto-merge enabled meanwhile, so a refused enqueue reports `conflict`.
+Core reports `queued` only when the train entry GitLab answers with, or the merge request's
+own train status when that page does not hold it, names this open merge request on the
+approved target branch. Anything else is `applied: 'maybe'`, and Core does not enqueue again.
+
+An unavailable or refused merge reports `policy-blocked` with a `blocker` (`conflicts`,
+`pipeline`, `approvals`, `discussions`, `draft`, `rebase`, `status-checks`, `checking`,
+`merge-train`, `auto-merge` or `other`) and GitLab's `mergeStatus`. `checking` means
+GitLab is still computing mergeability, so read again. The other failure rules of
+GitLab.com issue writes apply.
+
+What GitLab says about a rejected issue or merge request write is bounded before it reaches
+the caller. `fieldErrors` from GitLab name only `title` and `description`, and `messages`
+holds at most three entries. Each text is cut to 300 characters, loses control and format
+characters, has the connection's token and other credentials replaced with `[redacted]`,
+and is dropped when it carries markup. `mergeStatus` is present only when it is a GitLab
+status identifier.
+
+### Jira Cloud and Data Center issue writes
 
 Use the tracker methods on `IntegrationManager` from `@gitkraken/core-gitlens/plus/integrations/index.js`.
 Each call takes `providerId: IssuesCloudHostIntegrationId.Jira`, the selected `connectionId` and that
@@ -992,6 +1104,20 @@ connection's `resourceId` (the Atlassian cloud ID). The manager looks up the sit
 credential used for reads. If you supply `expectedAccountId`, the account returned by Jira's `/myself`
 must match. Use the returned `accountId` for subsequent calls. Issue and project keys can repeat across
 sites, so retain the cloud ID alongside the canonical issue ID.
+
+For Data Center, use `providerId: IssuesSelfManagedHostIntegrationId.JiraServer` with the selected
+`connectionId`, the existing read `resourceId` (the installation host, including any port), and `siteUrl`.
+`siteUrl` must be the exact normalized scheme, host, port and full context path returned by discovery,
+without a trailing slash. Core binds it to the selected stored session's configured address; it never
+uses the caller's URL as an independent destination. Different connections on the same host can name
+different context paths. Scheme-less stored addresses use the session's protocol, defaulting to HTTPS.
+The returned Data Center `accountId` is `/myself.key`, not the username. Supply it as `expectedAccountId`
+to bind subsequent calls; it is mandatory for deletion.
+
+Data Center edit, transition and delete also require `expectedProjectId`, taken from the resolved
+receipt's `project.id`. Core checks that project alongside the canonical issue ID, including when
+`issue` is a numeric ID. Keep the canonical key too, so moved-key aliases are refused. Cloud callers
+do not need the additional project precondition. The methods and success DTOs are shared:
 
 | Method                                | Additional input                                                                                                   | Success                                                                                                                           |
 | ------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------- |
@@ -1017,10 +1143,25 @@ or an ID that differs from the observed ID returns `conflict`. Each receipt cont
 and key, browser URL, project ID and key, issue type, summary, and workflow status ID, name and category.
 
 Before presenting a delete confirmation, resolve with `intent: 'delete'`. Delete checks the same
-site, account and issue on execution. Issues with subtasks are refused. The site grant must include
+site, account and issue on execution. Issues with subtasks are refused. For Cloud, the site grant must include
 the `delete:issue:jira` granular scope or the `write:jira-work` classic scope, and the user also needs
 Jira's Delete Issues permission. The GitKraken Jira grant currently needs an updated scope and
 reconnection before delete is available.
+
+Data Center checks the current user's project/issue permissions and the transitions Jira currently
+returns, including their editable screen fields. It does not use Cloud OAuth discovery, Cloud scopes
+or ADF. Pass a provider-native string description; convert Markdown to Jira wiki markup in the caller.
+Create metadata requires Jira 8.4 or newer and uses the project/type-scoped REST v2 endpoints.
+Both the documented `start`/`last` and newer `startAt`/`isLast` page formats are supported.
+See [Atlassian's create metadata guide](https://developer.atlassian.com/server/jira/platform/jira-rest-api-examples/)
+and [Data Center REST reference](https://docs.atlassian.com/software/jira/docs/api/REST/9.17.0/).
+
+Data Center refuses invalid or mismatched configured URLs, redirects and percent-encoded context paths.
+Expired stored credentials return `no-connection`; writes do not refresh them. Core checks that the
+connection remains current before returning discovery results or dispatching a mutation. For existing
+issues it also rechecks issue and project identity after reading permission and workflow metadata.
+Jira does not provide an atomic project/issue precondition for these mutations. Subtask cascade
+deletion and attachment uploads are outside this API.
 
 Failures have `ok: false` and a typed `reason`. An `invalid-input` result may include `fieldErrors`
 and `messages` from Jira. A scope mismatch returns `insufficient-scope` without expiring the read
@@ -1154,14 +1295,20 @@ the live source tip and sends Azure the approved SHA in `lastMergeSourceCommit`.
 
 Before dispatch Core checks the strategy and live refs, rereads the PR for retargeting, and checks the
 approved target tip again. A conflict from the current preview blocks completion. If the preview targets
-an older tip, Azure evaluates the current merge on dispatch. A queued merge remains unavailable for
-completion. Azure's update API provides no atomic target or PR revision comparison, so the target may
+an older tip, Azure evaluates the current merge on dispatch. When Azure reports the PR as active with
+a queued merge evaluation, completion is unavailable with reason `unknown` before dispatch.
+Azure's update API provides no atomic target or PR revision comparison, so the target may
 move after the preflight reads.
 Completion explicitly requests the selected merge strategy with policy bypass disabled.
 See the [Azure DevOps update API](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/pull-requests/update?view=azure-devops-rest-7.1)
 and [scoped policy configurations API](https://learn.microsoft.com/en-us/rest/api/azure/devops/git/policy-configurations/get?view=azure-devops-rest-7.1).
 
-`forbidden` includes write-scope and permission rejections. `policy-blocked`, `invalid-input`,
+`insufficient-scope` identifies an explicit missing-scope response from Azure; ordinary permission
+rejections remain `forbidden`, and an expired or rejected credential remains `no-connection` before dispatch.
+Validation rejections of dispatched writes can include bounded, redacted provider `messages`.
+A completion refused explicitly for required reviewers carries `policy: 'required-reviewers'` alongside
+`reason: 'policy-blocked'`; other policy refusals retain the generic reason.
+`policy-blocked`, `invalid-input`,
 `conflict`, `source-changed`, and `target-changed` distinguish provider and preflight failures.
 `completed` confirms Azure reported the PR completed and the merge succeeded. `pending` acknowledges a queued completion.
 The typed target read reports the PR as active while Azure still reports the merge queued, even if Azure
@@ -2277,7 +2424,8 @@ Both reads deduplicate results across pages and retain the configured installati
 A link the server returns is kept only when it names that entry on the configured installation; otherwise the web and
 HTTPS links are rebuilt from the configured URL and an SSH link, whose host and port cannot be derived, is omitted.
 
-Jira Data Center inherits Jira Cloud's row, except that it refuses `getCurrentAccount`. Its reads are addressed per host, so `domain` selects the instance and
+Jira Data Center inherits Jira Cloud's row. `getCurrentAccount` reads the immutable user key from the selected
+connection's full installation URL. For reads addressed by host, `domain` selects the instance and
 every read below is scoped to that one connection; a paged read that omits it gets the primary configured host,
 while `getIssuesBatch` refuses instead (see §4). `listOrgs` returns exactly one resource — the
 instance itself, synthesized from the configured host rather than fetched — and its projects carry the project key

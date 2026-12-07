@@ -6,7 +6,33 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ## [Unreleased]
 
+## [0.65.0] - 2026-12-04
+
 ### Added
+
+- Adds GitLab Self-Managed issue write discovery, creation, editing, closing, reopening, and permanent deletion when available. `IntegrationManager` uses the selected account and installation and verifies the project and issue identities before writing ([#6263](https://github.com/gitkraken/vscode-gitlens/issues/6263)).
+
+## [0.64.1] - 2026-12-03
+
+### Fixed
+
+- Restores ordinary working-tree watching when the active provider rejects a delegated Git ignore refresh, including when a newer change invalidates the refresh inputs ([#6473](https://github.com/gitkraken/vscode-gitlens/issues/6473)).
+
+### Changed
+
+- Includes the common Git directory's config file in `configWatchPaths` for standard and linked checkouts. Providers can observe effective config changes when the repository config is a symlink and its target changes outside the metadata watch.
+
+## [0.64.0] - 2026-12-03
+
+### Added
+
+- Adds GitLab.com merge request write discovery, creation between exact projects and branches, title and description editing, close, reopen, merge, and permanent deletion to `IntegrationManager`. The API uses the selected account and verifies the project and merge request identities before writing. It revalidates the target branch tip, uses GitLab's source SHA guard, and follows the project policy for direct merges and merge trains (plus/integrations) ([#6262](https://github.com/gitkraken/vscode-gitlens/issues/6262))
+
+## [0.63.0] - 2026-12-03
+
+### Added
+
+- Allows a native filesystem watcher to prune ignored files while preserving tracked edits. Providers opt in with `supportsTrackedGitIgnorePaths` and receive checkout-relative `protectedPaths` alongside `protectedDirectories`. Providers observe `configWatchPaths` for changes to system and global Git configuration, including creation of a config file. Providers also report newly discovered nested `.gitignore` files or signal overflow. Core requires live checkout and common metadata watches, verifies delivered ignore matches against the checkout index when a checker is available, delivers potential tracked edits when no checker is available, and rescans when protection changes ([#6454](https://github.com/gitkraken/vscode-gitlens/issues/6454)).
 
 - Adds `PullRequestStackInfo.mergedLayers` — how many of a stack's layers have already merged, since GitHub keeps merged layers in the stack's `size` at their positions. `getStackedMergeCount` now subtracts it, so a layer whose lower layers merged counts only what its merge still lands. The repository stacks read always sets it; GitHub.com GraphQL reads set it only for a host that opts in with `getPullRequestReadOptions()` answering `stackMergedLayers: true` (one more connection per pull request read, a rate-limit point per 100 rows), and with it the pull request etag includes the merged layers, so a held row whose lower layers merge reads as changed; otherwise it is `undefined` and counts are as before (git, plus/git-github, plus/integrations)
 - Adds `indexLockWait: 'extended'` to `GitRunOptions` and `GitOperationRunOptions`, which keeps retrying a write that finds `index.lock` held by another process for about 3s instead of 0.7s, for a write the user started and is waiting on. The staging writes (`stageFile`, `stageFiles`, `stageDirectory`, `unstageFile`, `unstageFiles`, `unstageDirectory`, `stageAll`, `unstageAll`) now take run options (git, git-cli) ([#6352](https://github.com/gitkraken/vscode-gitlens/issues/6352))
@@ -15,8 +41,45 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 - **Breaking (git, git-cli)** — The staging writes (`stageFile`, `stageFiles`, `stageDirectory`, `unstageFile`, `unstageFiles`, `unstageDirectory`, `stageAll`, `unstageAll`) reject with a `StageError` (reason `'indexLocked'`, with `action` saying stage or unstage) when another process still held `index.lock` after the wait, where they rejected with git-cli's `GitError`; git's error stays on `.original`. Every other failure rejects as before, and a cancellation or a rejecting `beforeIndexLockRetry` still rejects as thrown ([#6352](https://github.com/gitkraken/vscode-gitlens/issues/6352))
 
+## [0.62.0] - 2026-12-03
+
 ### Fixed
 
+- Preserves working-tree change notifications for tracked files that match Git ignore rules. For Git CLI checkouts, watchers keep these paths observable and confirm ignore matches against the index before filtering events ([#6466](https://github.com/gitkraken/vscode-gitlens/issues/6466)).
+
+## [0.61.1] - 2026-12-03
+
+### Changed
+
+- Reduces native repository watcher traffic from Git fsmonitor daemon artifacts and Watchman cookies (git) ([#6453](https://github.com/gitkraken/vscode-gitlens/issues/6453))
+
+## [0.61.0] - 2026-12-02
+
+### Added
+
+- Lets filesystem watcher providers manage Git ignore pruning per checkout. Core supplies the effective rules and the directories that need tracked-file coverage, then reconciles the working tree when the provider finishes refreshing. Unsupported inputs use Core-managed pruning ([#6454](https://github.com/gitkraken/vscode-gitlens/issues/6454)).
+
+## [0.60.1] - 2026-12-02
+
+### Fixed
+
+- Fixes false conflict reports while Azure DevOps Services and Server evaluate the merge of a reactivated pull request (plus/integrations) ([#6386](https://github.com/gitkraken/vscode-gitlens/issues/6386))
+
+## [0.60.0] - 2026-12-01
+
+### Added
+
+- Adds GitLab.com issue write discovery, creation, title and description editing, close, reopen, and permanent deletion to `IntegrationManager`. The API uses the selected account's effective permissions and verifies the canonical project and issue identities before dispatch (plus/integrations) ([#6261](https://github.com/gitkraken/vscode-gitlens/issues/6261), [#6433](https://github.com/gitkraken/vscode-gitlens/pull/6433), [gitkraken/kepler#5427](https://github.com/gitkraken/kepler/issues/5427))
+
+## [0.59.0] - 2026-12-01
+
+### Added
+
+- Adds Jira Data Center issue write options and create, edit, transition, and delete operations to `IntegrationManager`. Writes verify the configured connection, full installation URL, account, and canonical project and issue identities. The API discovers required fields and workflow transitions, reports refused or unconfirmed writes, and uses the installation's current account (plus/integrations) ([#6272](https://github.com/gitkraken/vscode-gitlens/issues/6272), [#6427](https://github.com/gitkraken/vscode-gitlens/pull/6427), [gitkraken/kepler#5438](https://github.com/gitkraken/kepler/issues/5438))
+
+### Fixed
+
+- Preserves redacted provider validation messages in Azure DevOps Services and Server pull request write failures, distinguishes explicit missing-scope responses from permission failures, and identifies required-reviewer policy refusals without changing the existing policy reason (plus/integrations) ([#6385](https://github.com/gitkraken/vscode-gitlens/issues/6385))
 - Fixes `isGitUnanswered` reading a failed git lookup as git's answer: when the locator rejected with `UnableToFindGitError` or `InvalidGitConfigError`, a repository lookup answered "not a repository" and the untrusted bare clone check was skipped. Both errors now count as no answer from git, so callers reject rather than remember a wrong answer (git-cli)
 
 ## [0.58.0] - 2026-11-30
@@ -1539,7 +1602,16 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 - Initial release. Bundles `@gitlens/utils`, `@gitlens/git`, `@gitlens/git-cli`, `@gitlens/ai`, and `@gitlens/git-github` into a single core npm package with subpath exports.
 
-[unreleased]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.57.0...HEAD
+[unreleased]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.64.1...core
+[0.64.1]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.64.0..releases/core/v0.64.1
+[0.64.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.63.0..releases/core/v0.64.0
+[0.63.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.62.0..releases/core/v0.63.0
+[0.62.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.61.1..releases/core/v0.62.0
+[0.61.1]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.61.0..releases/core/v0.61.1
+[0.61.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.60.1..releases/core/v0.61.0
+[0.60.1]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.60.0..releases/core/v0.60.1
+[0.60.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.59.0..releases/core/v0.60.0
+[0.59.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.58.0..releases/core/v0.59.0
 [0.58.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.57.0...gitkraken:releases/core/v0.58.0
 [0.57.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.56.1...gitkraken:releases/core/v0.57.0
 [0.56.1]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.56.0...gitkraken:releases/core/v0.56.1

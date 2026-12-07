@@ -7,6 +7,7 @@ import type { CommitGraphRowAdapter, CommitGraphSourceRow } from './contracts/ro
 import { defaultCommitGraphRowAdapter } from './contracts/rows.js';
 import type { CommitGraphScrollMarkersControllerFactory } from './contracts/scrollMarkers.js';
 import type {
+	AssociatedItemMetadata,
 	GraphDownstreams,
 	GraphExcludeRefs,
 	GraphExcludeTypes,
@@ -48,6 +49,7 @@ export interface CommitGraphRefsExtension {
 	): TemplateResult;
 	renderPullRequestTooltip(pullRequest: PullRequestMetadata): TemplateResult;
 	renderIssueTooltip(issue: IssueMetadata): TemplateResult;
+	renderAssociatedItemTooltip?(item: AssociatedItemMetadata): TemplateResult;
 }
 
 export interface CommitGraphWipStatsExtension {
@@ -83,8 +85,8 @@ export interface CommitGraphProfile {
 	readonly laneCollapse?: CommitGraphLaneCollapseExtension;
 	readonly stickyTimeline?: CommitGraphStickyTimelineExtension;
 	readonly scrollMarkers?: CommitGraphScrollMarkersExtension;
-	/** Host-owned row content, placed by each provider's `zone` (`message` by default, or `ref`) and rendered after the
-	 *  built-in extensions. */
+	/** Host-owned row content, placed by each provider's `zone` (`message` by default, `ref` or `author`) and
+	 *  rendered after the built-in extensions. */
 	readonly rowAdornments?: readonly RowAdornmentProvider<TemplateResult>[];
 	readonly renderRefFinder?: GraphRefFinderRenderer;
 	readonly resolveWipRowContext?: GraphWipRowContextResolver;

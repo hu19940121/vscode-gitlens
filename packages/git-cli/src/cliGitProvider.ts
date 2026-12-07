@@ -1,12 +1,11 @@
 import { promises as fs } from 'node:fs';
 import { homedir } from 'node:os';
 import * as path from 'node:path';
-import { env } from 'node:process';
 import type { CachedGitTypes, MergeTargetsChangeEvent } from '@gitlens/git/cache.js';
 import { Cache, resetDropsPendingRuns } from '@gitlens/git/cache.js';
 import type { GitServiceContext } from '@gitlens/git/context.js';
 import type { GitFileStatus } from '@gitlens/git/models/fileStatus.js';
-import type { RepositoryChange } from '@gitlens/git/models/repository.js';
+import type { GitDir, RepositoryChange } from '@gitlens/git/models/repository.js';
 import { deletedOrMissing } from '@gitlens/git/models/revision.js';
 import type { GitOperationRunOptions } from '@gitlens/git/providers/operations.js';
 import type {
@@ -19,12 +18,14 @@ import { parseGitRemoteUrl } from '@gitlens/git/utils/remote.utils.js';
 import { isUncommitted } from '@gitlens/git/utils/revision.utils.js';
 import { getRefChangeKind } from '@gitlens/git/watching/changeEvent.js';
 import { GitIgnoreFilter } from '@gitlens/git/watching/gitIgnoreFilter.js';
+import type { GitIgnoreWatchInputs } from '@gitlens/git/watching/provider.js';
 import { sanitizeIgnoredWorktreeFolders } from '@gitlens/git/watching/watcherPatterns.js';
 import { isCancellationError } from '@gitlens/utils/cancellation.js';
 import type { Event } from '@gitlens/utils/event.js';
 import { Emitter } from '@gitlens/utils/event.js';
 import { getScopedLogger } from '@gitlens/utils/logger.scoped.js';
 import { joinPaths, maybeUri, normalizePath, splitPath, trimTrailingSlashes } from '@gitlens/utils/path.js';
+import { isWindows } from '@gitlens/utils/platform.js';
 import { cancellable } from '@gitlens/utils/promise.js';
 import { iterateByDelimiter } from '@gitlens/utils/string.js';
 import type { Uri } from '@gitlens/utils/uri.js';
@@ -34,6 +35,7 @@ import { fsExists } from './exec/exec.js';
 import type { FilteredGitFeatures, GitFeatureOrPrefix, GitFeatures } from './exec/features.js';
 import type { GitFeatureUnsupportedMessage, GitOptions, NamedRefs } from './exec/git.js';
 import { batchLiteralPathspecs, Git, gitConfigsStatus, GitError, GitErrors } from './exec/git.js';
+import { isGitDirMovedByEnv } from './exec/gitDirResolver.js';
 import { readCommonGitDir, readHeadState } from './exec/headState.js';
 import type { IndexRefresherOptions } from './exec/indexRefresh.js';
 import { IndexRefresher } from './exec/indexRefresh.js';
@@ -61,6 +63,9 @@ import { WorktreesGitSubProvider } from './providers/worktrees.js';
 
 /** How long reading the folders whose worktrees are ignored may take before it counts as failed (a hung mount) */
 const ignoredWorktreeRootsTimeoutMs = 5000;
+const maxProtectedWatchPaths = 4096;
+const maxProtectedWatchListingBytes = 1024 * 1024;
+const ignoreConfigOverrideRegex = /core\.(?:excludesfile|ignorecase)/i;
 
 export interface CliGitProviderOptions {
 	/** Use an existing Cache instance, or one will be created */
@@ -143,6 +148,10 @@ export class CliGitProvider implements GitProvider {
 	private readonly _ignoredWorktreeFolders: readonly string[];
 	/** By common git dir, the folders whose worktrees are ignored there: a common git dir never moves while it is open */
 	private readonly _ignoredWorktreeRoots = new Map<string, Promise<readonly string[]>>();
+	private readonly _configWatchPaths = new WeakMap<
+		Readonly<Record<string, string | undefined>>,
+		Promise<readonly string[] | undefined>
+	>();
 	private readonly _indexRefresher: IndexRefresher;
 	private readonly _unregisterListener: { dispose(): void };
 	private readonly _resetListener: { dispose(): void };
@@ -944,22 +953,21 @@ export class CliGitProvider implements GitProvider {
 		if (filter == null) {
 			const gitDir = this._cache.gitDir.get(repoPath);
 			const gitDirPath = gitDir?.uri.fsPath ?? `${repoPath}/.git`;
-			// The watch service asks for the filter directly, not through the per-repository sub-providers, and its
-			// config listing is shared by the repository's checkouts once this one is registered
-			const getIgnoreConfig = async () => {
-				await this._cache.ensureRegistered(repoPath);
-				return this.config.getIgnoreConfig(repoPath);
-			};
 			filter = new GitIgnoreFilter({
 				repoPath: repoPath,
 				gitDirPath: gitDirPath,
 				fs: this.context.fs,
-				// Resolved the way git resolves it; unset, git reads its default location instead
-				getGlobalExcludesPath: async () => {
-					const { excludesFile: configured } = await getIgnoreConfig();
-					return configured != null
-						? resolveGitPathConfig(configured, repoPath)
-						: getDefaultGlobalExcludesPath();
+				getConfig: async () => {
+					await this._cache.ensureRegistered(repoPath);
+					const env = this._git.getRunEnvironment();
+					const { excludesFile, ignoreCase } = await this.config.getIgnoreConfig(repoPath);
+					return {
+						globalExcludesPath:
+							excludesFile == null
+								? getDefaultGlobalExcludesPath(env)
+								: resolveGitPathConfig(excludesFile, repoPath, env),
+						ignoreCase: parseIgnoreCase(ignoreCase),
+					};
 				},
 				// `info/exclude` lives in the COMMON git dir — a linked worktree's own git dir has none
 				getInfoExcludePath: async () => {
@@ -968,18 +976,189 @@ export class CliGitProvider implements GitProvider {
 
 					return `${(gitDir.commonUri ?? gitDir.uri).fsPath}/info/exclude`;
 				},
+				invalidateConfig: () => this._cache.deleteIgnoreConfig(repoPath),
 				getGitIgnorePaths: () => this.getGitIgnorePaths(repoPath),
-				getIgnoreCase: async () => {
-					const { ignoreCase: value } = await getIgnoreConfig();
-					if (value == null) return undefined;
-					if (parseGitBoolean(value)) return true;
-
-					return isGitBooleanFalse(value) ? false : undefined;
-				},
 			});
 			this._cache.gitIgnore.set(repoPath, filter);
 		}
 		return filter;
+	}
+
+	private async getConfigWatchPaths(
+		repoPath: string,
+		env: Readonly<Record<string, string | undefined>>,
+	): Promise<readonly string[] | undefined> {
+		const cached = this._configWatchPaths.get(env);
+		if (cached != null) return cached;
+
+		// KEEP: git var separates global candidates with LF and has no NUL-delimited output.
+		if (
+			[env.HOME, env.XDG_CONFIG_HOME, env.USERPROFILE, env.HOMEPATH, env.HOMEDRIVE].some(
+				value => value != null && (/[\r\n]/.test(value) || value.split(path.sep).includes('..')),
+			)
+		) {
+			return undefined;
+		}
+
+		const read = async (
+			name: 'GIT_CONFIG_SYSTEM' | 'GIT_CONFIG_GLOBAL',
+			limit: number,
+		): Promise<string[] | undefined> => {
+			const result = await this._git.run(
+				{ cwd: repoPath, env: env, errors: 'ignore', expectedExitCodes: [1] },
+				'var',
+				name,
+			);
+			if (result.completion.status !== 'exited' || result.stderr) return undefined;
+
+			if (result.exitCode === 1 && !result.stdout) {
+				const disabled =
+					name === 'GIT_CONFIG_SYSTEM'
+						? parseGitBoolean(env.GIT_CONFIG_NOSYSTEM)
+						: env.HOME == null && !env.XDG_CONFIG_HOME;
+				return disabled ? [] : undefined;
+			}
+
+			const output = isWindows ? result.stdout.replaceAll('\r\n', '\n') : result.stdout;
+			if (result.exitCode !== 0 || !output.endsWith('\n') || /[\r\0\ufffd]/.test(output)) return undefined;
+
+			const paths = output.slice(0, -1).split('\n');
+			return paths.length <= limit && paths.every(candidate => path.isAbsolute(candidate)) ? paths : undefined;
+		};
+		const pending = Promise.all([read('GIT_CONFIG_SYSTEM', 1), read('GIT_CONFIG_GLOBAL', 2)]).then(
+			([system, global]) => (system != null && global != null ? [...new Set([...system, ...global])] : undefined),
+		);
+		this._configWatchPaths.set(env, pending);
+		let paths: readonly string[] | undefined;
+		try {
+			paths = await pending;
+			return paths;
+		} finally {
+			if (paths == null) {
+				this._configWatchPaths.delete(env);
+			}
+		}
+	}
+
+	async getGitIgnoreWatchInputs(
+		repoPath: string,
+		gitDir: GitDir,
+		options?: { refreshConfig?: boolean },
+	): Promise<GitIgnoreWatchInputs | undefined> {
+		if (!this._localRepositories) return undefined;
+
+		await this._cache.ensureRegistered(repoPath);
+		if (options?.refreshConfig) {
+			this._cache.deleteIgnoreConfig(repoPath);
+		}
+		const gitEnv = this._git.getRunEnvironment();
+		if (
+			isGitDirMovedByEnv(gitEnv) ||
+			gitEnv.GIT_INDEX_FILE != null ||
+			gitEnv.GIT_CONFIG != null ||
+			gitEnv.GIT_CONFIG_GLOBAL != null ||
+			gitEnv.GIT_CONFIG_SYSTEM != null ||
+			ignoreConfigOverrideRegex.test(gitEnv.GIT_CONFIG_PARAMETERS ?? '') ||
+			Object.entries(gitEnv).some(
+				([key, value]) => key.startsWith('GIT_CONFIG_KEY_') && ignoreConfigOverrideRegex.test(value ?? ''),
+			)
+		) {
+			return undefined;
+		}
+
+		const config = await this.config.getIgnoreConfig(repoPath, { observableOnly: true });
+		if (config == null) return undefined;
+
+		const ignoreCase = parseIgnoreCase(config.ignoreCase);
+		if (config.ignoreCase != null && ignoreCase == null) return undefined;
+
+		if (
+			config.excludesFile?.startsWith('%(prefix)/') ||
+			(config.excludesFile?.startsWith('~') &&
+				config.excludesFile !== '~' &&
+				!config.excludesFile.startsWith('~/'))
+		) {
+			return undefined;
+		}
+
+		const commonGitDirPath = (gitDir.commonUri ?? gitDir.uri).fsPath;
+		const excludesFilePath =
+			config.excludesFile == null
+				? getDefaultGlobalExcludesPath(gitEnv)
+				: resolveGitPathConfig(config.excludesFile, repoPath, gitEnv);
+		if (
+			!path.isAbsolute(commonGitDirPath) ||
+			(config.excludesFile != null && excludesFilePath == null) ||
+			(excludesFilePath != null && !path.isAbsolute(excludesFilePath))
+		) {
+			return undefined;
+		}
+
+		const systemAndGlobalConfigPaths = await this.getConfigWatchPaths(repoPath, gitEnv);
+		if (systemAndGlobalConfigPaths == null) return undefined;
+
+		const sharedIndex = await this._git.run(
+			{ cwd: repoPath, env: gitEnv, errors: 'throw' },
+			'rev-parse',
+			'--shared-index-path',
+		);
+		if (sharedIndex.completion.status !== 'exited' || sharedIndex.exitCode !== 0 || sharedIndex.stdout.trim()) {
+			return undefined;
+		}
+
+		const tracked = await this._git.run(
+			{ cwd: repoPath, env: gitEnv, errors: 'throw', maxBuffer: maxProtectedWatchListingBytes },
+			'ls-files',
+			'-z',
+			'--cached',
+			'--ignored',
+			'--exclude-standard',
+			'--stage',
+		);
+		if (
+			tracked.completion.status !== 'exited' ||
+			tracked.exitCode !== 0 ||
+			tracked.stderr ||
+			tracked.stdout.includes('\ufffd')
+		) {
+			return undefined;
+		}
+
+		const protectedPaths = new Set<string>();
+		const ancestors = new Set<string>();
+		for (const record of iterateByDelimiter(tracked.stdout, '\0')) {
+			if (!record) continue;
+
+			const separator = record.indexOf('\t');
+			if (separator === -1) return undefined;
+
+			const entry = record.substring(separator + 1);
+			protectedPaths.add(entry);
+			if (record.startsWith('160000 ')) {
+				ancestors.add(`${entry}/`);
+			}
+			for (let slash = entry.indexOf('/'); slash !== -1; slash = entry.indexOf('/', slash + 1)) {
+				ancestors.add(entry.substring(0, slash + 1));
+			}
+			if (protectedPaths.size + ancestors.size > maxProtectedWatchPaths) return undefined;
+		}
+
+		const protectedDirectories = new Set<string>();
+		if (ancestors.size !== 0) {
+			const refused = await this.checkIgnore(repoPath, [...ancestors], protectedDirectories, { noIndex: true });
+			if (refused != null) return undefined;
+		}
+
+		if (gitEnv !== this._git.getRunEnvironment()) return undefined;
+
+		return {
+			infoExcludePath: path.join(commonGitDirPath, 'info', 'exclude'),
+			excludesFilePath: excludesFilePath ?? null,
+			ignoreCase: ignoreCase ?? false,
+			configWatchPaths: [...new Set([...systemAndGlobalConfigPaths, path.join(commonGitDirPath, 'config')])],
+			protectedPaths: [...protectedPaths].sort(),
+			protectedDirectories: Array.from(protectedDirectories, directory => directory.slice(0, -1)).sort(),
+		};
 	}
 
 	async getIgnoredDirectories(repoPath: string, cancellation?: AbortSignal): Promise<string[]> {
@@ -1189,12 +1368,6 @@ export class CliGitProvider implements GitProvider {
 		}
 	}
 
-	/**
-	 * `check-ignore` dies on the first path it can't answer (inside a submodule, beyond a symlink, outside the repository,
-	 * or empty), where this repository ignores nothing, having answered every path before it, so the paths after it are
-	 * asked again, less those in the folder of a path refused for a symlink or submodule, which share its fate. Each path
-	 * is answered once, in one run plus one for each refusal. Any other failure is thrown.
-	 */
 	async getIgnoredPaths(
 		repoPath: string,
 		paths: readonly string[],
@@ -1202,9 +1375,84 @@ export class CliGitProvider implements GitProvider {
 		cancellation?: AbortSignal,
 	): Promise<Set<string>> {
 		const ignored = new Set<string>();
+		const ambiguous = new Set<string>();
+		await this.collectIgnoredPaths(repoPath, paths, ignored, options, cancellation, ambiguous);
+		if (ambiguous.size) {
+			// KEEP: check-ignore rejects :(literal), and a wildcard matching an unrelated index entry can mask an ignore rule.
+			await this.collectIgnoredPaths(
+				repoPath,
+				[...ambiguous],
+				ignored,
+				{ ...options, noIndex: true },
+				cancellation,
+			);
+		}
+		if (!ignored.size) return ignored;
+
+		const names = new Map<string, string>();
+		for (const match of ignored) {
+			names.set(match, path.relative(repoPath, path.resolve(repoPath, match)).split(path.sep).join('/'));
+		}
+		const untracked = new Set(names.values());
+		const untrackedIgnoringCase = new Set(Array.from(untracked, foldGitPathCase));
+		const prefix = ['ls-files', '-z', '--cached'];
+		const runOptions = {
+			cwd: repoPath,
+			errors: 'throw',
+			cancellation: cancellation,
+			priority: options?.priority,
+		} as const;
+		for (const batch of batchLiteralPathspecs([...ignored], prefix)) {
+			const result = await this._git.run(
+				{ ...runOptions, env: { GIT_ICASE_PATHSPECS: '1' } },
+				...prefix,
+				'--',
+				...batch,
+			);
+			for (const indexed of iterateByDelimiter(result.stdout, '\0')) {
+				for (let name = indexed; name; name = name.substring(0, name.lastIndexOf('/'))) {
+					untracked.delete(name);
+					untrackedIgnoringCase.delete(foldGitPathCase(name));
+				}
+			}
+		}
+
+		let ignoreCase: boolean | undefined;
+		for (const [original, name] of names) {
+			if (!untracked.has(name)) {
+				ignored.delete(original);
+				continue;
+			}
+			if (untrackedIgnoringCase.has(foldGitPathCase(name))) continue;
+
+			if (ignoreCase == null) {
+				const result = await this._git.run(
+					{ ...runOptions, expectedExitCodes: [1] },
+					'config',
+					'--bool',
+					'--get',
+					'core.ignorecase',
+				);
+				ignoreCase = result.stdout.trim() === 'true';
+			}
+			if (ignoreCase) {
+				ignored.delete(original);
+			}
+		}
+		return ignored;
+	}
+
+	private async collectIgnoredPaths(
+		repoPath: string,
+		paths: readonly string[],
+		ignored: Set<string>,
+		options?: { priority?: GitCommandPriority; noIndex?: boolean },
+		cancellation?: AbortSignal,
+		ambiguous?: Set<string>,
+	): Promise<void> {
 		let pending = paths;
 		while (pending.length) {
-			const refused = await this.checkIgnore(repoPath, pending, ignored, options, cancellation);
+			const refused = await this.checkIgnore(repoPath, pending, ignored, options, cancellation, ambiguous);
 			if (refused == null) break;
 
 			const folder = refused.folderWide ? getRefusedFolder(pending[refused.index]) : undefined;
@@ -1213,7 +1461,6 @@ export class CliGitProvider implements GitProvider {
 				pending = pending.filter(p => !p.startsWith(folder) || hasDotSegment(p));
 			}
 		}
-		return ignored;
 	}
 
 	/**
@@ -1224,10 +1471,10 @@ export class CliGitProvider implements GitProvider {
 		repoPath: string,
 		paths: readonly string[],
 		ignored: Set<string>,
-		options: { priority?: GitCommandPriority } | undefined,
-		cancellation: AbortSignal | undefined,
+		options?: { priority?: GitCommandPriority; noIndex?: boolean },
+		cancellation?: AbortSignal,
+		ambiguous?: Set<string>,
 	): Promise<{ index: number; folderWide: boolean } | undefined> {
-		// check-ignore reads each line as a pathspec, so a leading `:` would be parsed as magic; `./` makes it a literal path
 		const lines = paths.map(p => (p.startsWith(':') ? `./${p}` : p));
 
 		let stdout: string;
@@ -1244,6 +1491,7 @@ export class CliGitProvider implements GitProvider {
 					expectedExitCodes: [1],
 				},
 				'check-ignore',
+				...(options?.noIndex ? ['--no-index'] : []),
 				'-v',
 				'-n',
 				'-z',
@@ -1261,15 +1509,17 @@ export class CliGitProvider implements GitProvider {
 		// when it re-includes the path
 		let index = 0;
 		let field = 0;
-		let matched = false;
+		let pattern = '';
 		for (const value of iterateByDelimiter(stdout, '\0')) {
 			if (field === 2) {
-				matched = value.length > 0 && !value.startsWith('!');
+				pattern = value;
 			} else if (field === 3) {
-				if (matched && index < paths.length) {
-					ignored.add(paths[index]);
+				const name = paths[index++];
+				if (name != null && pattern && !pattern.startsWith('!')) {
+					ignored.add(name);
+				} else if (name != null && !pattern && ambiguous != null && /[*?[\\]/.test(name)) {
+					ambiguous.add(name);
 				}
-				index++;
 			}
 			field = (field + 1) % 4;
 		}
@@ -1368,21 +1618,41 @@ function getSharedRefs(changes: readonly RepositoryChange[], refs: readonly stri
  * relative path is taken from the repository root. Done here rather than with `git config --type=path`, which needs
  * git 2.18, newer than the minimum supported version.
  */
-function resolveGitPathConfig(value: string, repoPath: string): string {
+function resolveGitPathConfig(
+	value: string,
+	repoPath: string,
+	gitEnv: Readonly<Record<string, string | undefined>>,
+): string | undefined {
 	if (value === '~' || value.startsWith('~/')) {
-		return path.join(env.HOME || homedir(), value.substring(1));
+		const home = gitEnv.HOME;
+		if (home == null) return undefined;
+		if (value === '~') return home || undefined;
+
+		return path.join(home || path.sep, value.substring(2));
 	}
 
 	return path.resolve(repoPath, value);
 }
 
+function parseIgnoreCase(value: string | undefined): boolean | undefined {
+	if (value == null) return undefined;
+	if (parseGitBoolean(value)) return true;
+
+	return isGitBooleanFalse(value) ? false : undefined;
+}
+
+function foldGitPathCase(name: string): string {
+	// KEEP: Git's C-locale pathspec matching folds only ASCII.
+	return name.replace(/[A-Z]/g, c => c.toLowerCase());
+}
+
 /** Where git reads global excludes when `core.excludesFile` is unset: `$XDG_CONFIG_HOME/git/ignore`, else `$HOME/.config/git/ignore` */
-function getDefaultGlobalExcludesPath(): string | undefined {
-	const xdgConfigHome = env.XDG_CONFIG_HOME;
+function getDefaultGlobalExcludesPath(gitEnv: Readonly<Record<string, string | undefined>>): string | undefined {
+	const xdgConfigHome = gitEnv.XDG_CONFIG_HOME;
 	if (xdgConfigHome) return path.join(xdgConfigHome, 'git', 'ignore');
 
-	const home = env.HOME || homedir();
-	return home ? path.join(home, '.config', 'git', 'ignore') : undefined;
+	const home = gitEnv.HOME ?? (isWindows ? homedir() : undefined);
+	return home == null ? undefined : path.join(home || path.sep, '.config', 'git', 'ignore');
 }
 
 /**

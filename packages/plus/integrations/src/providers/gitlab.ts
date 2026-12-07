@@ -20,7 +20,7 @@ import { uniqueBy } from '@gitlens/utils/iterable.js';
 import { batch, mapSettledBounded } from '@gitlens/utils/promise.js';
 import type { IntegrationAuthenticationProviderDescriptor } from '../authentication/integrationAuthenticationProvider.js';
 import type { IntegrationAuthenticationService } from '../authentication/integrationAuthenticationService.js';
-import type { ProviderAuthenticationSession } from '../authentication/models.js';
+import type { ConfiguredIntegrationDescriptor, ProviderAuthenticationSession } from '../authentication/models.js';
 import { toTokenWithInfo } from '../authentication/models.js';
 import { toCollectionScopeFailure } from '../collectionMetadata.js';
 import { GitCloudHostIntegrationId, GitSelfManagedHostIntegrationId } from '../constants.js';
@@ -28,6 +28,7 @@ import type { IntegrationServiceContext } from '../context.js';
 import { IntegrationReadUnavailableError } from '../errors.js';
 import type { IntegrationConnectionChangeEvent } from '../integrationService.js';
 import { GitHostIntegration } from '../models/gitHostIntegration.js';
+import type { GitLabIssueWriteScope } from '../models/gitlabIssueWrites.js';
 import type { AccountWideIssuesResult, SearchMyIssuesOptions } from '../models/integration.js';
 import type { SearchMyPullRequestsOptions, SearchPullRequestsOptions } from '../models/publicIntegration.js';
 import type {
@@ -36,6 +37,8 @@ import type {
 	PullRequestEtagFields,
 	PullRequestEtagInclude,
 } from '../reads/etag.js';
+import { baseUrlFromDomain, matchesInstallationOrigin } from '../utils/domain.utils.js';
+import { getSelfManagedBaseUrl } from '../utils/integration.utils.js';
 import type { GitLabIntegrationIds } from './gitlab/gitlab.utils.js';
 import { getGitLabPullRequestIdentityFromMaybeUrl, matchesGitLabOrgNamespace } from './gitlab/gitlab.utils.js';
 import {
@@ -45,6 +48,7 @@ import {
 	toGitLabIssueEtagFields,
 	toGitLabPullRequestEtagFields,
 } from './gitlab/models.js';
+import type { GitLabWriteTransport } from './gitlab/writeTransport.js';
 import { providersMetadata } from './metadata.js';
 import type {
 	ProviderApiPagedResult,
@@ -70,6 +74,29 @@ import {
 	readEtagFieldsByRepository,
 	resolveBranchPullRequests,
 } from './utils/providerPaging.js';
+
+function matchesGitLabWriteInstallation(
+	scope: GitLabIssueWriteScope,
+	connection: Pick<ConfiguredIntegrationDescriptor, 'baseUrl' | 'domain'>,
+	protocol?: string,
+): boolean {
+	const { baseUrl, providerId } = scope;
+	if (providerId === GitSelfManagedHostIntegrationId.CloudGitLabSelfHosted) {
+		const configured = connection.baseUrl ?? connection.domain;
+		return (
+			configured != null &&
+			matchesInstallationOrigin(configured, baseUrl) &&
+			getSelfManagedBaseUrl(providerId, configured, protocol) === baseUrl &&
+			(connection.domain == null || matchesInstallationOrigin(connection.domain, baseUrl))
+		);
+	}
+
+	return [connection.baseUrl, connection.domain].every(
+		value =>
+			value == null ||
+			(matchesInstallationOrigin(value, baseUrl) && baseUrlFromDomain(value, protocol) === baseUrl),
+	);
+}
 
 const metadata = providersMetadata[GitCloudHostIntegrationId.GitLab];
 const authProvider: IntegrationAuthenticationProviderDescriptor = Object.freeze({
@@ -131,6 +158,31 @@ abstract class GitLabIntegrationBase<ID extends GitLabIntegrationIds> extends Gi
 	GitLabRepositoryDescriptor
 > {
 	protected abstract apiBaseUrlFor(session: ProviderAuthenticationSession): string;
+
+	async getWriteTransport(
+		scope: GitLabIssueWriteScope,
+		connection: ConfiguredIntegrationDescriptor,
+		isSelectionCurrent: () => boolean,
+	): Promise<{ transport: GitLabWriteTransport; isCurrent: () => Promise<boolean> } | undefined> {
+		if (scope.providerId !== this.id || !isSelectionCurrent()) return undefined;
+
+		const protocol = new URL(scope.baseUrl).protocol;
+		if (!matchesGitLabWriteInstallation(scope, connection, protocol)) return undefined;
+
+		const { cloud } = connection;
+		const session = await this.resolveReadSessionOrThrow(scope.connectionId, undefined, cloud);
+		if (session?.id !== scope.connectionId || session.cloud !== cloud || !session.accessToken) return undefined;
+		if (!matchesGitLabWriteInstallation(scope, session, session.protocol)) return undefined;
+		if (this.isEnterprise && this.getSelfManagedInstallationUrl(session) !== scope.baseUrl) return undefined;
+
+		const tracked = this.trackWriteSession(session, { cloud: cloud, observeHostChanges: true });
+		const isRetired = () => !isSelectionCurrent() || !this.isIntegrationAccessEnabled() || tracked.isRetired();
+		const isCurrent = async () => !isRetired() && (await tracked()) && !isRetired();
+		const api = await this.authenticationService.apis.gitlab;
+		if (api == null || isRetired()) return undefined;
+
+		return { transport: api.getWriteTransport(scope, session, isCurrent, isRetired), isCurrent: isCurrent };
+	}
 
 	/** The installation base the PAT-based reads take on self-hosted GitLab; gitlab.com passes none. */
 	protected enterpriseBaseUrlFor(session: ProviderAuthenticationSession): string | undefined {

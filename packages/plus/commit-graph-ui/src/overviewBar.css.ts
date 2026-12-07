@@ -164,8 +164,11 @@ export const overviewBarStyles: CSSResult = css`
 	}
 
 	.pill--selected {
-		outline: 2px solid var(--gl-graph-focus);
-		outline-offset: -2px;
+		outline: var(--gl-graph-overview-bar-selected-outline-width, 2px) solid var(--gl-graph-focus);
+		outline-offset: var(
+			--gl-graph-overview-bar-selected-outline-offset,
+			calc(-1 * var(--gl-graph-overview-bar-selected-outline-width, 2px))
+		);
 	}
 
 	/* The selectable part of the chip: the roving tab stop, and the only control that opens the branch
@@ -217,6 +220,13 @@ export const overviewBarStyles: CSSResult = css`
 	.pill__agent-count {
 		font-variant-numeric: tabular-nums;
 		opacity: 0.8;
+	}
+
+	svg.pill__icon {
+		flex-shrink: 0;
+		inline-size: 1em;
+		block-size: 1em;
+		translate: 0 0.09em;
 	}
 
 	.pill__unpushed-icon {
