@@ -7,17 +7,19 @@ import { keyed } from 'lit/directives/keyed.js';
 import { focusOutlineButton } from '@gitlens/components/components/styles/lit/a11y.css.js';
 import { boxSizingBase, scrollableBase } from '@gitlens/components/components/styles/lit/base.css.js';
 import { localizedContent } from '@gitlens/components/localizedContent.js';
+import type { SetUpRemoteProviderCommandArgs } from '../../../../commands/remoteProviders.js';
 import { proFeaturePreviewUsageDurationInDays } from '../../../../constants.subscription.js';
 import type { Source } from '../../../../constants.telemetry.js';
 import type { SubscriptionLoginCommandArgs } from '../../../../plus/gk/models/subscription.js';
 import { createCommandLink } from '../../../../system/commands.js';
-import type { GraphIntent } from '../../../plus/graph/protocol.js';
+import type { GraphIntent, GraphUnrecognizedRemote } from '../../../plus/graph/protocol.js';
 import { notifyService } from '../../shared/actions/rpc.js';
 import { waitForFocusSettled } from '../../shared/focus.js';
 import { emitTelemetrySentEvent } from '../../shared/telemetry.js';
 import { graphServicesContext, graphStateContext } from './context.js';
 import type { GraphIntentCopy } from './intentCopy.js';
 import { getIntentCopy, getIntentSourceDetail, getIntentTelemetryDetail } from './intentCopy.js';
+import { getFeaturedUnrecognizedRemote } from './utils/remoteSetup.utils.js';
 import '../../shared/components/button.js';
 import '../../shared/components/card/card.js';
 import '@gitlens/components/components/codeIcon.js';
@@ -25,6 +27,13 @@ import '../../shared/components/feature-badge.js';
 import '../../shared/components/gitlens-logo-circle.js';
 
 const src = { source: 'graph', detail: 'signin' } as const satisfies Source;
+
+type RemoteSetupCard = {
+	readonly repoId: string;
+	readonly repoPath: string;
+	readonly remote: GraphUnrecognizedRemote;
+	readonly linked: boolean;
+};
 
 const resendVerificationCooldownSeconds = 30;
 const syncStatusDelayMs = 1500;
@@ -607,6 +616,10 @@ export class GlGraphAccessAccount extends SignalWatcher(LitElement) {
 				color: var(--vscode-foreground);
 			}
 
+			.setup__card--linked {
+				--gl-card-hover-background: var(--gl-card-background);
+			}
+
 			.setup-card {
 				display: flex;
 				gap: var(--gl-space-10);
@@ -616,6 +629,14 @@ export class GlGraphAccessAccount extends SignalWatcher(LitElement) {
 			.setup-card__icon {
 				flex: none;
 				color: var(--vscode-charts-blue);
+			}
+
+			.setup-card__icon--warning {
+				color: var(--gl-color-feedback-warning-quiet-fg);
+			}
+
+			.setup-card__icon--success {
+				color: var(--gl-color-feedback-success-quiet-fg);
 			}
 
 			.setup-card__content {
@@ -1163,6 +1184,8 @@ export class GlGraphAccessAccount extends SignalWatcher(LitElement) {
 	@state()
 	private _slideIndex = 0;
 
+	private _remoteSetupCard: RemoteSetupCard | undefined;
+	private _refocusContinue = false;
 	private _cooldownInterval: ReturnType<typeof setInterval> | undefined;
 	private _syncTimer: ReturnType<typeof setTimeout> | undefined;
 	private _stripInterval: ReturnType<typeof setInterval> | undefined;
@@ -1213,6 +1236,14 @@ export class GlGraphAccessAccount extends SignalWatcher(LitElement) {
 		}
 		this._lastScreen = screen;
 
+		const previousCard = this._remoteSetupCard;
+		const card = screen === 'welcome' ? this.getRemoteSetupCard() : undefined;
+		this._remoteSetupCard = card;
+		if (previousCard != null && screen === 'welcome' && (card == null || (!previousCard.linked && card.linked))) {
+			const focused = this.shadowRoot?.activeElement;
+			this._refocusContinue = focused == null || focused.closest('.setup__card--remote') != null;
+		}
+
 		if (screen === 'signin' && !this.introVideo && this._stripInterval == null) {
 			this.startStripTimer();
 		} else if (this.introVideo && this._stripInterval != null) {
@@ -1222,8 +1253,36 @@ export class GlGraphAccessAccount extends SignalWatcher(LitElement) {
 		}
 	}
 
+	private getRemoteSetupCard(): RemoteSetupCard | undefined {
+		const { repositories, selectedRepository } = this.graphState;
+		const repo = repositories?.find(r => r.id === selectedRepository);
+		if (repo == null) return undefined;
+
+		const remotes = repo.unrecognizedRemotes;
+		const previous = this._remoteSetupCard;
+		if (previous?.repoId === repo.id && !remotes?.some(r => r.domain === previous.remote.domain)) {
+			if (previous.linked || repo.provider?.bestRemoteName === previous.remote.name) {
+				return previous.linked ? previous : { ...previous, linked: true };
+			}
+		}
+
+		const remote = getFeaturedUnrecognizedRemote(repo);
+		if (remote == null) return undefined;
+
+		return { repoId: repo.id, repoPath: repo.path, remote: remote, linked: false };
+	}
+
 	protected override updated(changedProperties: Map<PropertyKey, unknown>): void {
 		super.updated(changedProperties);
+
+		if (this._refocusContinue) {
+			this._refocusContinue = false;
+
+			const focused = document.activeElement;
+			if (document.hasFocus() && (focused == null || focused === document.body || focused === this)) {
+				this.renderRoot?.querySelector<HTMLElement>('gl-button.continue')?.focus();
+			}
+		}
 
 		// `signInGateVariant` is resolved exactly on gate-rendering paths (`unassigned` when
 		// cohort-less) — requiring it keeps Restricted-Mode renders out of the funnel and defers the
@@ -1590,6 +1649,7 @@ export class GlGraphAccessAccount extends SignalWatcher(LitElement) {
 					${this.showLayoutOptions ? this.renderLayoutOptions() : nothing}
 					<div class="setup">
 						<h2 class="setup__label">${l10n.t('Set up your workflow')}</h2>
+						${this.renderRemoteSetupCard()}
 						<gl-card class="setup__card" href=${createCommandLink('gitlens.showSettingsPage!ai')}>
 							<div class="setup-card">
 								<code-icon class="setup-card__icon" icon="sparkle"></code-icon>
@@ -1635,6 +1695,47 @@ export class GlGraphAccessAccount extends SignalWatcher(LitElement) {
 				</div>
 			</div>
 		`;
+	}
+
+	private renderRemoteSetupCard(): unknown {
+		const card = this._remoteSetupCard;
+		if (card == null) return nothing;
+
+		const { domain, name } = card.remote;
+		return html`<gl-card
+			class="setup__card setup__card--remote ${card.linked ? 'setup__card--linked' : ''}"
+			href=${
+				card.linked
+					? nothing
+					: createCommandLink<SetUpRemoteProviderCommandArgs>('gitlens.setUpRemoteProvider', {
+							repoPath: card.repoPath,
+							remote: name,
+							source: { source: 'graph', detail: 'welcome' },
+						})
+			}
+		>
+			<div class="setup-card">
+				<code-icon
+					class="setup-card__icon ${card.linked ? 'setup-card__icon--success' : 'setup-card__icon--warning'}"
+					icon=${card.linked ? 'pass-filled' : 'link'}
+				></code-icon>
+				<div class="setup-card__content" aria-live="polite">
+					<span class="setup-card__title"
+						>${card.linked ? l10n.t('{0} is set up', domain) : l10n.t('Set up {0} ({1})', domain, name)}</span
+					>
+					${
+						card.linked
+							? nothing
+							: html`<span class="setup-card__hint"
+									>${l10n.t(
+										"This repository's remote isn't recognized, so commit and file links, avatars, and pull requests are off.",
+									)}</span
+								>`
+					}
+				</div>
+				${card.linked ? nothing : html`<code-icon class="setup-card__chevron" icon="chevron-right"></code-icon>`}
+			</div>
+		</gl-card>`;
 	}
 
 	private renderLayoutOptions(): unknown {

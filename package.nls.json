@@ -642,6 +642,8 @@
 	"command.gitlens.scopeToWorktree:graph.title": "Scope to Worktree",
 	"command.gitlens.setRemoteAsDefault:graph.title": "Set as Default",
 	"command.gitlens.setRemoteAsDefault:views.title": "Set as Default",
+	"command.gitlens.setRemoteNoWebInterface.title": "Mark Remote as Having No Web Interface",
+	"command.gitlens.setUpRemoteProvider.title": "Set Up Remote Provider...",
 	"command.gitlens.setUpstream:graph.title": "Set Upstream...",
 	"command.gitlens.setUpstream:views.title": "Set Upstream...",
 	"command.gitlens.settings.refresh.title": "Refresh",

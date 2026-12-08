@@ -635,6 +635,8 @@
 	"command.gitlens.scopeToWorktree:graph.title": "将范围限定为工作树",
 	"command.gitlens.setRemoteAsDefault:graph.title": "设为默认",
 	"command.gitlens.setRemoteAsDefault:views.title": "设为默认",
+	"command.gitlens.setRemoteNoWebInterface.title": "将远程标记为无 Web 界面",
+	"command.gitlens.setUpRemoteProvider.title": "设置远程提供程序...",
 	"command.gitlens.setUpstream:graph.title": "设置上游...",
 	"command.gitlens.setUpstream:views.title": "设置上游...",
 	"command.gitlens.settings.refresh.title": "刷新",

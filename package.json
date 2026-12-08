@@ -9964,9 +9964,18 @@
 				"title": "%command.gitlens.setRemoteAsDefault:views.title%"
 			},
 			{
+				"command": "gitlens.setRemoteNoWebInterface",
+				"title": "%command.gitlens.setRemoteNoWebInterface.title%"
+			},
+			{
 				"command": "gitlens.settings.refresh",
 				"title": "%command.gitlens.settings.refresh.title%",
 				"icon": "$(refresh)"
+			},
+			{
+				"command": "gitlens.setUpRemoteProvider",
+				"title": "%command.gitlens.setUpRemoteProvider.title%",
+				"category": "%command.category%"
 			},
 			{
 				"command": "gitlens.setUpstream:graph",
@@ -16023,8 +16032,16 @@
 					"when": "false"
 				},
 				{
+					"command": "gitlens.setRemoteNoWebInterface",
+					"when": "false"
+				},
+				{
 					"command": "gitlens.settings.refresh",
 					"when": "false"
+				},
+				{
+					"command": "gitlens.setUpRemoteProvider",
+					"when": "gitlens:repos:withRemotes && !gitlens:untrusted"
 				},
 				{
 					"command": "gitlens.setUpstream:graph",
