@@ -1466,7 +1466,11 @@ export class GraphWebviewProvider implements WebviewProvider<State, State, Graph
 					tracker,
 					() => this._wip.lastWorkingTreeChange,
 				),
-				onWorktreeEnrichment: this._worktreeEnrichmentEvent.subscribe(buffer, tracker),
+				onWorktreeEnrichment: this._worktreeEnrichmentEvent.subscribe(
+					buffer,
+					tracker,
+					() => this._wip.lastWorktreeEnrichment,
+				),
 				onWipRefetched: this._wipRefetchedEvent.subscribe(buffer, tracker),
 			},
 			hover: {
@@ -2658,6 +2662,9 @@ export class GraphWebviewProvider implements WebviewProvider<State, State, Graph
 					}
 					case 'dimMergeCommits':
 						pending.push(configuration.updateEffective('graph.dimMergeCommits', changes[key]));
+						break;
+					case 'showAgentAttribution':
+						pending.push(configuration.updateEffective('graph.showAgentAttribution', changes[key]));
 						break;
 					case 'onlyFollowFirstParent':
 						pending.push(configuration.updateEffective('graph.onlyFollowFirstParent', changes[key]));
@@ -5530,6 +5537,7 @@ export class GraphWebviewProvider implements WebviewProvider<State, State, Graph
 			scrollMarkerTypes: this.getScrollMarkerTypes(),
 			searchAutocompleteOnFocus: configuration.get('graph.searchAutocompleteOnFocus'),
 			shortcuts: shortcutsEnabled ? shortcutOverrides : { '*': false },
+			showAgentAttribution: configuration.get('graph.showAgentAttribution'),
 			showGhostRefsOnRowHover: configuration.get('graph.showGhostRefsOnRowHover'),
 			showRemoteNamesOnRefs: configuration.get('graph.showRemoteNames'),
 			showWorktreeWipStats: configuration.get('graph.showWorktreeWipStats'),

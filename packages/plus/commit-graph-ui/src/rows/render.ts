@@ -35,6 +35,7 @@ import { html, nothing, svg } from 'lit';
 import type { StyleInfo } from '@gitlens/components/cspStyleMap.directive.js';
 import { cspStyleMap } from '@gitlens/components/cspStyleMap.directive.js';
 import { LruMap } from '@gitlens/utils/lruMap.js';
+import { getAltKeySymbol } from '@gitlens/utils/platform.js';
 import { formatPlural } from '@gitlens/utils/plural.js';
 import { splitMessage } from '@gitlens/utils/string.js';
 import type { GraphBuiltInRowAction, GraphRowAction } from '../contracts/contributions.js';
@@ -563,7 +564,7 @@ function renderMessageContent(message: string, showBody: boolean): TemplateResul
 	const bodyText = showBody && body ? body.replace(/\s+/g, ' ').trim() : '';
 	result = html`<span class="gl-graph__message-subject">${renderInlineMarkup(summary)}</span>${
 			bodyText
-				? html`<span class="gl-graph__message-sep">•</span
+				? html`<span class="gl-graph__message-sep">&bull;</span
 						><span class="gl-graph__message-body">${renderInlineMarkup(bodyText)}</span>`
 				: nothing
 		}`;
@@ -703,7 +704,7 @@ function renderChangesViz(mode: ChangesColumnMode, stats: RowStats, compact: boo
 			// deletions read as a true minus at this weight. `compact` abbreviates long counts (1840 → 1.8k).
 			return html`<span class="gl-graph__changes-numbers"
 				><span class="gl-graph__changes-added">+${formatChangesLines(additions, compact)}</span
-				><span class="gl-graph__changes-deleted">−${formatChangesLines(deletions, compact)}</span></span
+				><span class="gl-graph__changes-deleted">&minus;${formatChangesLines(deletions, compact)}</span></span
 			>`;
 		case 'squares': {
 			const squares = computeChangesSquares(additions, deletions);
@@ -1065,7 +1066,9 @@ function renderRowActions(
 							type="button"
 							tabindex="-1"
 							data-row-action="open-changes"
-							data-tooltip=${l10n.t('Open All Changes (Alt: with Working Tree)')}
+							data-tooltip=${l10n.t('Open All Changes')}
+							data-tooltip-detail=${l10n.t('{keys} + Click to open with Working Tree')}
+							data-tooltip-keys=${getAltKeySymbol()}
 							aria-label=${l10n.t('Open All Changes')}
 						>
 							<code-icon icon="diff-multiple"></code-icon>

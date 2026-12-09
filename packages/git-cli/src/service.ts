@@ -47,7 +47,12 @@ export interface CliGitServiceOptions {
 	/** Folders, relative to a repository's common git dir, whose worktrees core acts as if didn't exist */
 	ignoredWorktreeFolders?: CliGitProviderOptions['ignoredWorktreeFolders'];
 
-	/** Refreshes a checkout's index after core's own writes rewrote it (see `CliGitProviderOptions`); off by default */
+	/**
+	 * Refreshes a checkout's index after core's own writes rewrote it, and once a status read of the whole checkout
+	 * finds entries git had to re-check, after 2 seconds without another such read, at most once per checkout per 10
+	 * seconds, and never while a rebase, merge, cherry-pick or revert is paused (see `CliGitProviderOptions`); off by
+	 * default
+	 */
 	refreshIndexAfterWrites?: CliGitProviderOptions['refreshIndexAfterWrites'];
 
 	/**
@@ -86,6 +91,14 @@ export interface CliGitServiceOptions {
 
 	/** For tests only; production never passes it (see `WorktreeSummaryServiceOptions.verifyBaseRemeasure`) */
 	verifyBaseRemeasure?: WorktreeSummaryServiceOptions['verifyBaseRemeasure'];
+
+	/**
+	 * Reads a subscribed worktree summary's dirty flag from `getStatus({ untracked: 'normal', reuseGeneration: true })`,
+	 * for a host that reads that status on every working-tree change (see
+	 * `WorktreeSummaryServiceOptions.dirtyFromStatus`). The service advances the provider's status clock on the watch
+	 * service's working-tree changes, as that requires. Off by default.
+	 */
+	summaryDirtyFromStatus?: WorktreeSummaryServiceOptions['dirtyFromStatus'];
 }
 
 /**
@@ -128,9 +141,8 @@ export function createCliGitService(options: CliGitServiceOptions): GitService {
 	const service = GitService.createSingleton(options.watchingProvider, {
 		watchPolling: options.watchPolling,
 		verifyBaseRemeasure: options.verifyBaseRemeasure,
-		// The host's file system reads the shared `.git/config` the watch service compares reports of
+		summaryDirtyFromStatus: options.summaryDirtyFromStatus,
 		readFile: path => options.context.fs.readFile(fileUri(path)),
-		// And lists the directory the admin entries of its worktrees are in
 		readDirectory: path => options.context.fs.readDirectory(fileUri(path)),
 		disposables: statWorkers != null ? [statWorkers] : undefined,
 	});
@@ -155,10 +167,8 @@ export function createCliGitService(options: CliGitServiceOptions): GitService {
 					? options.validateUnwatchedCaches.timeoutMs
 					: undefined,
 			maxFsThreads: maxFsThreads,
-			// Straight from the local file system, as git reads these paths: a worker thread can't call the host's
-			// `context.fs`, and a path read one way must read the same the other, or a batch that failed (whose paths
-			// are read one at a time) would report as moved what only read differently. Listings and file reads too, so
-			// the validator reads one file system
+			// KEEP: every read here from the local file system, never `context.fs`: a worker can't call it, and a
+			// failed batch re-read one path at a time must read alike or it reports moves that aren't
 			statMany: paths => statWorkers.statMany(paths),
 			stat: statLocal,
 			readDirectory: async path => {
@@ -181,13 +191,12 @@ export function createCliGitService(options: CliGitServiceOptions): GitService {
 					throw ex;
 				}
 			},
-			// Only for a path whose git dir is cached, which it finds the common git dir from without running git
+			// KEEP: only for a path whose git dir is cached, so the validator never runs git
 			getIgnoredWorktreeRoots: repoPath =>
 				provider.cache.gitDir.get(repoPath) != null
 					? provider.getIgnoredWorktreeRoots(repoPath)
 					: Promise.resolve([]),
 			resolveGitDir: repoPath => provider.config.resolveGitDirWithoutGit(repoPath),
-			// The watch service keys repositories as the cache does (`getRepositoryKey` normalizes a file path alike)
 			isWatched: repoPath => service.watchService?.isRepoWatched(repoPath) ?? false,
 		});
 		provider.cache.setReadValidator(
@@ -203,15 +212,13 @@ export function createCliGitService(options: CliGitServiceOptions): GitService {
 		});
 	}
 
-	// Advance the provider cache's status generation clock from the watch session's global events — the standalone
-	// analogue of what the VS Code host wires in `GitProviderService`. Without this, a consumer that passes a
-	// `watchingProvider` and drives watch sessions gets FS events but a FROZEN clock, so `dedupeByStatusGeneration`
-	// degrades to the pre-change/post-change stale-join this branch exists to fix. Standalone has no `Repository`
-	// models, so there are no force-fired `closed`/`lastFetched` bypassing the session for the global repo event to
-	// miss. Subscriptions are torn down with the service (its `watchService`'s emitters are disposed on dispose).
+	// KEEP: the status clock must advance on every working-tree change, or status reads join and reuse pre-change ones
 	service.watchService?.onDidChangeWorkingTree(repoPath => provider.cache.onWorkingTreeChanged(repoPath));
-	// Announced kinds were evicted when core announced its write; evicting them again would discard what the host
-	// re-read since
+	provider.cache.setStatusReuseGate(repoPath => service.watchService?.isWorkingTreeWatched(repoPath) ?? false);
+	// KEEP: a checkout watched again, or no longer polled, may have changed unheard meanwhile
+	service.watchService?.onDidChangeRepoWatched(e => provider.cache.onWorkingTreeChanged(e.repoPath));
+	service.watchService?.onDidChangeWatchMode(e => provider.cache.onWorkingTreeChanged(e.repoPath));
+	// KEEP: never pass announced changes; evicting them again discards what the host re-read since the announcement
 	service.watchService?.onDidChangeRepository(e => {
 		const changes = e.getUnannouncedChanges();
 		if (changes.length) {
@@ -221,8 +228,6 @@ export function createCliGitService(options: CliGitServiceOptions): GitService {
 			});
 		}
 	});
-	// FETCH_HEAD maps to no session change, and there's no `Repository` model here to force-fire `lastFetched` (as
-	// the VS Code host does), so bridge it straight to the cache or the last-fetched time is never re-read.
 	service.watchService?.onDidChangeFetchHead(repoPath =>
 		provider.cache.onRepositoryChanged(repoPath, ['lastFetched']),
 	);

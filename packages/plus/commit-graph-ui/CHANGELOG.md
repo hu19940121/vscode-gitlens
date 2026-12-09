@@ -6,6 +6,68 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ## [Unreleased]
 
+### Changed
+
+- `themes/vscode.css` colours the keycaps in tooltips from VS Code's keybinding label colours
+
+### Fixed
+
+- A tooltip that's already open updates in place when its text changes, such as a branch's ahead and behind counts after a fetch, without closing or moving, and closes if its element is replaced ([#6573](https://github.com/gitkraken/vscode-gitlens/issues/6573))
+- The lane fold chevron's tooltip, `aria-label` and accessible description say "1 commit", not "1 commits", for a lane with one commit ([#6572](https://github.com/gitkraken/vscode-gitlens/issues/6572))
+
+## [0.5.6] - 2026-12-05
+
+### Added
+
+- `--gl-graph-tooltip-key-border`, `--gl-graph-tooltip-key-background`, `--gl-graph-tooltip-key-foreground` and `--gl-graph-tooltip-key-radius` for styling the keycap in a tooltip's second line
+
+### Changed
+
+- The tooltips on the Open All Changes row action and a lane's fold chevron show their Alt+click and Shift+click alternatives on a second, smaller line, with the key drawn as a keycap
+
+## [0.5.5] - 2026-12-05
+
+### Added
+
+- `action` on associated items: the verb a click on the chip performs, shown as the first line of its hover card above the item's title
+
+### Changed
+
+- The tracking tooltips on a branch's upstream and local segments show the ahead and behind counts on a second, smaller line under the branch name
+
+### Fixed
+
+- A pull request or issue hover card without a title keeps its icon and number on one line
+- Hovering an element again after its tooltip text changed, such as a branch's ahead and behind counts after a fetch, shows the new text instead of reopening the old tooltip
+
+## [0.5.4] - 2026-12-04
+
+### Fixed
+
+- Resizing the graph across the width where it switches between its list and table layouts no longer raises a "ResizeObserver loop completed with undelivered notifications" error, which failed host test runs that treat page errors as failures
+
+## [0.5.3] - 2026-12-04
+
+### Fixed
+
+- The published styles and templates no longer hold characters past U+00FF in Lit template text, which a host's ASCII-only minifier cannot escape; Kepler's production build rejected them
+
+## [0.5.2] - 2026-12-04
+
+### Changed
+
+- `includeOnlyRefs` and `excludeRefs` are compared entry by entry, so a host that passes a new map with the same entries no longer makes the graph lay out every loaded row again
+
+### Fixed
+
+- A scroll that lands in the same frame as rows arriving above the view no longer counts the arrived rows as distance scrolled, which could switch the graph to placeholder rows as if it had jumped
+
+## [0.5.1] - 2026-12-04
+
+### Fixed
+
+- Rows that arrive above a scrolled graph, and lanes that fold or unfold above it, no longer count as a scroll: keeping the view in place no longer restyles every rendered row twice, reveals the sticky timeline or dismisses an open hover card
+
 ## [0.5.0] - 2026-12-04
 
 ### Added
@@ -80,7 +142,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 - Initial release of the host-neutral commit graph engine (`@gitkraken/commit-graph`) and its Lit renderer (`@gitkraken/commit-graph-ui`)
 
-[unreleased]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.5.0...HEAD
+[unreleased]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.5.6...HEAD
+[0.5.6]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.5.5...gitkraken:releases/commit-graph/v0.5.6
+[0.5.5]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.5.4...gitkraken:releases/commit-graph/v0.5.5
+[0.5.4]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.5.3...gitkraken:releases/commit-graph/v0.5.4
+[0.5.3]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.5.2...gitkraken:releases/commit-graph/v0.5.3
+[0.5.2]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.5.1...gitkraken:releases/commit-graph/v0.5.2
+[0.5.1]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.5.0...gitkraken:releases/commit-graph/v0.5.1
 [0.5.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.4.0...gitkraken:releases/commit-graph/v0.5.0
 [0.4.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.3.1...gitkraken:releases/commit-graph/v0.4.0
 [0.3.1]: https://github.com/gitkraken/vscode-gitlens/compare/releases/commit-graph/v0.3.0...gitkraken:releases/commit-graph/v0.3.1

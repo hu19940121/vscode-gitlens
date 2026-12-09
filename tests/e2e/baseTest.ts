@@ -562,6 +562,8 @@ export const test = base.extend<BaseFixtures, WorkerFixtures>({
 					`--extensionTestsPath=${runnerPath}`,
 					`--extensions-dir=${extensionsDir}`,
 					`--user-data-dir=${userDataDir}`,
+					// KEEP: Positron writes its logs under the user's home instead of `--user-data-dir`; specs read GitLens' log from the profile
+					`--logsPath=${path.join(userDataDir, 'logs')}`,
 					...(vscodeOptions.locale != null ? [`--locale=${vscodeOptions.locale}`] : []),
 					...(vscodeOptions.logLevel != null ? [`--log=${vscodeOptions.logLevel}`] : []),
 					workspacePath,
@@ -605,6 +607,15 @@ export const test = base.extend<BaseFixtures, WorkerFixtures>({
 
 			try {
 				const page = await electronApp.firstWindow();
+				// KEEP: Xvfb has no window manager; at the default size Positron overflows the GitLens activity bar tab
+				if (process.platform === 'linux') {
+					await electronApp.evaluate(({ BrowserWindow }) => {
+						for (const window of BrowserWindow.getAllWindows()) {
+							window.setBounds({ x: 0, y: 0, width: 1920, height: 1080 });
+						}
+					});
+				}
+
 				const gitlens = new GitLensPage(page, evaluate);
 
 				// Wait for GitLens to activate before providing to tests.

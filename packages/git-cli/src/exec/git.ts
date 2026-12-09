@@ -49,7 +49,7 @@ import { getChangesForCommand, leadingCommand, scanLeadingOptions } from './comm
 import { EventLoopMonitor } from './eventLoopMonitor.js';
 import { CancelledRunError, RunError } from './exec.errors.js';
 import type { ProcessSpawner, ProcessSpawnOptions, RunOptions, RunResult } from './exec.js';
-import { endStdin, fsExists, runSpawn } from './exec.js';
+import { endStdin, fsExists, runSpawn, withoutTrace2EventLines } from './exec.js';
 import type { GitCommandPriority, GitResult, GitRunOptions, GitSpawnOptions } from './exec.types.js';
 import type { FilteredGitFeatures, GitFeatureOrPrefix, GitFeatures } from './features.js';
 import { gitFeaturesByVersion } from './features.js';
@@ -160,6 +160,12 @@ export const gitConfigsLogWithSignatures = ['-c', 'log.showSignature=true'] as c
 export const gitConfigsPull = ['-c', 'merge.autoStash=true', '-c', 'rebase.autoStash=true'] as const;
 export const gitConfigsStatus = ['-c', 'color.status=false'] as const;
 
+export const lazyFetchRefused = /^warning: lazy fetching disabled/im;
+
+export function getLazyFetchEnv(lazyFetch: boolean | undefined): { GIT_NO_LAZY_FETCH: string } | undefined {
+	return lazyFetch === false ? { GIT_NO_LAZY_FETCH: '1' } : undefined;
+}
+
 export const GitErrors = {
 	alreadyCheckedOut: /already checked out/i,
 	alreadyExists: /already exists/i,
@@ -260,6 +266,10 @@ export const GitErrors = {
 // here because it's long-established as part of this module's surface.
 export { GitWarnings };
 export type { GitWarningKey } from '@gitlens/git/errors.js';
+
+function getRunKey(configs: readonly string[] | undefined, gitCommand: string): string {
+	return configs?.length ? `${configs.join(' ')} ${gitCommand}` : gitCommand;
+}
 
 export class GitError extends Error {
 	readonly cmd: string | undefined;
@@ -1303,12 +1313,12 @@ export class Git {
 			// entry with its own `AbortAggregate` — the underlying spawn can then never join an in-flight
 			// run that started before this caller's own write.
 			if (options.caching.force) {
-				options.caching.cache.delete(cachePath, gitCommand);
+				options.caching.cache.delete(cachePath, getRunKey(options.configs, gitCommand));
 			}
 
 			return options.caching.cache.getOrCreate(
 				cachePath,
-				gitCommand,
+				getRunKey(options.configs, gitCommand),
 				async (cacheable, signal) => {
 					// Bind the shared spawn to the aggregate `signal` (fires only when ALL current callers
 					// abort), not this-caller's `options.cancellation` — otherwise a superseded caller's
@@ -1537,7 +1547,7 @@ export class Git {
 			unshared ? `${unsharedRunCounter.next()}:` : ''
 		}${encoding != null && encoding !== 'utf8' ? `${encoding}:` : ''}${cancellation != null ? `${getAbortSignalId(cancellation)}:` : ''}${
 			indexLockWait != null ? `indexLockWait=${indexLockWait}:` : ''
-		}${gitCommand}`;
+		}${getRunKey(configs, gitCommand)}`;
 
 		// When the subprocess actually started — `start` includes GitQueue wait, which is congestion rather
 		// than anything the repository did. Stays undefined for a dedup rider or a command aborted while queued.
@@ -2282,13 +2292,14 @@ export class Git {
 			} catch {}
 		}
 
+		const exMessage = ex != null ? withoutTrace2EventLines(ex.message) : undefined;
 		if (ex != null) {
 			Logger.error(
 				undefined,
 				`${formatLoggableScopeBlock(id ? `GIT:\u2190${id}` : 'GIT')} ${command} \u00b7 ${
 					isCancellationError(ex)
 						? `cancelled${ex.reason != null ? ` (${ex.reason === 'aborted' ? 'cancellation' : ex.reason})` : ''}`
-						: (ex.message || String(ex) || '')
+						: (exMessage || ex.name)
 								.trim()
 								.replace(/fatal:\s*/g, '')
 								.replace(/\r?\n|\r/g, ' \u00b7 ')
@@ -2309,7 +2320,9 @@ export class Git {
 			`${duration}ms`,
 		)} ${command}${status}`;
 		if (ex != null) {
-			this.options.logger?.error(`${logMessage} \u2022 FAILED\n${String(ex)}`);
+			this.options.logger?.error(
+				`${logMessage} \u2022 FAILED\n${exMessage === ex.message ? String(ex) : `${ex.name}: ${exMessage}`}`,
+			);
 		} else {
 			this.options.logger?.info(`${logMessage} \u2022 completed`);
 		}

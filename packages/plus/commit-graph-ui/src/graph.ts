@@ -114,6 +114,7 @@ import type {
 	GraphSelectedRows,
 	GraphWipStateById,
 } from './contracts/state.js';
+import { includeNoRefsKey } from './contracts/state.js';
 import type { CommitGraphStickyTimelineController, StickyTimelineHost } from './contracts/stickyTimeline.js';
 import { createGraphDebugSnapshot, getGraphDebugDiagnostics } from './debug.js';
 import type { LaneCollapseChipContext } from './extensions/laneCollapse/adornmentProvider.js';
@@ -565,7 +566,7 @@ const changesModeOptions: readonly { mode: ChangesColumnMode; label: string }[] 
 const changesModeGlyphs: Record<ChangesColumnMode, TemplateResult> = {
 	numbers: html`<span class="gl-graph__changes-mode-glyph-numbers"
 		><span class="gl-graph__changes-mode-glyph-added">+N</span
-		><span class="gl-graph__changes-mode-glyph-deleted">−N</span></span
+		><span class="gl-graph__changes-mode-glyph-deleted">&minus;N</span></span
 	>`,
 	squares: html`<span class="gl-graph__changes-mode-glyph-squares"
 		>${(['added', 'added', 'added', 'added', 'deleted'] as const).map(
@@ -610,6 +611,49 @@ function hasShallowChanged(
 	if (keys.length !== Object.keys(old).length) return true;
 
 	return keys.some(key => value[key] !== old[key]);
+}
+
+function refOptEntriesEqual(a: object, b: object): boolean {
+	const left = a as Readonly<Record<string, unknown>>;
+	const right = b as Readonly<Record<string, unknown>>;
+	const keys = Object.keys(left);
+	if (keys.length !== Object.keys(right).length) return false;
+
+	for (const key of keys) {
+		if (!Object.hasOwn(right, key)) return false;
+
+		const x = left[key];
+		const y = right[key];
+		if (Array.isArray(x) && Array.isArray(y)) {
+			if (x.length !== y.length || x.some((item, i) => item !== y[i])) return false;
+		} else if (x !== y) {
+			return false;
+		}
+	}
+	return true;
+}
+
+function refOptMapsEqual(
+	a: Readonly<Record<string, unknown>> | undefined,
+	b: Readonly<Record<string, unknown>> | undefined,
+): boolean {
+	if (a === b) return true;
+	if (a == null || b == null) return false;
+
+	const keys = Object.keys(a);
+	if (keys.length !== Object.keys(b).length) return false;
+
+	for (const key of keys) {
+		if (!Object.hasOwn(b, key)) return false;
+		if (key === includeNoRefsKey) continue;
+
+		const x = a[key];
+		const y = b[key];
+		if (x === y) continue;
+		if (typeof x !== 'object' || typeof y !== 'object' || x == null || y == null) return false;
+		if (!refOptEntriesEqual(x, y)) return false;
+	}
+	return true;
 }
 
 let nextGraphInstanceId = 0;
@@ -784,22 +828,41 @@ export class GlCommitGraph extends LitElement {
 	/** The header settings button for a host with its own menu, drawn whenever this is set; `open` is reported as
 	 *  `aria-expanded`. Activating it, or a right-click in the header, dispatches `gl-graph-headermenu`. */
 	@property({ attribute: false, hasChanged: hasShallowChanged }) headerMenu?: { label?: string; open?: boolean };
-	// Ref-visibility filters (Hide branch / Hide Remotes·Tags·Stashes). Applied client-side: hidden
-	// heads/remotes/tags drop from the ref pills + scroll-rail markers (the current HEAD is always
-	// kept), and `excludeTypes.stashes` drops stash rows from the engine input.
-	// The host re-pushes these via DidChangeRefsVisibility WITHOUT re-querying rows, so the filtering is
-	// the webview's responsibility.
-	@property({ type: Object }) excludeRefs?: GraphExcludeRefs;
+	@property({ type: Object })
+	get excludeRefs(): GraphExcludeRefs | undefined {
+		return this._excludeRefs;
+	}
+	set excludeRefs(value: GraphExcludeRefs | undefined) {
+		// KEEP: return on the last value offered, not only the kept one, or each host render re-walks an equal map.
+		if (value === this._offeredExcludeRefs) return;
+
+		this._offeredExcludeRefs = value;
+		if (refOptMapsEqual(this._excludeRefs, value)) return;
+
+		this._excludeRefs = value;
+	}
+	private _excludeRefs?: GraphExcludeRefs;
+	private _offeredExcludeRefs?: GraphExcludeRefs;
 	@property({ type: Object }) excludeTypes?: GraphExcludeTypes;
 	// Per-upstream-name → tracking local branch names (packages/git-cli's `downstreamMap`, keyed
 	// `${remoteOwner}/${branchName}`). Lets a tracked remote survive the "Hide Remote Branches" toggle
 	// (isRefHidden). It no longer feeds the `upstream` scroll-rail marker — that follows HEAD's own upstream
 	// (`ref.current`), not every remote some local branch happens to track.
 	@property({ type: Object }) downstreams?: GraphDownstreams;
-	// Branches-visibility narrowing (Current/Smart/Favorited). When set, only commits reachable from an
-	// included ref tip stay visible; empty/undefined means "all branches". Applied client-side (the host
-	// ships the full `--all` row set and re-pushes this without re-querying), so it's the webview's job.
-	@property({ type: Object }) includeOnlyRefs?: GraphIncludeOnlyRefs;
+	@property({ type: Object })
+	get includeOnlyRefs(): GraphIncludeOnlyRefs | undefined {
+		return this._includeOnlyRefs;
+	}
+	set includeOnlyRefs(value: GraphIncludeOnlyRefs | undefined) {
+		if (value === this._offeredIncludeOnlyRefs) return;
+
+		this._offeredIncludeOnlyRefs = value;
+		if (refOptMapsEqual(this._includeOnlyRefs, value)) return;
+
+		this._includeOnlyRefs = value;
+	}
+	private _includeOnlyRefs?: GraphIncludeOnlyRefs;
+	private _offeredIncludeOnlyRefs?: GraphIncludeOnlyRefs;
 	// Branch pinned to the leftmost lane(s) (the host's pin-branch-to-edge option). Resolved to a sha and fed
 	// to the engine as `pinnedShas`; a floating "Jump to Pinned Branch" pill scrolls to it when off-screen.
 	@property({ type: Object }) pinnedRef?: GraphPinnedRef;
@@ -1046,6 +1109,7 @@ export class GlCommitGraph extends LitElement {
 	// The ref find widget, held so opening it can hand over focus (it owns the input).
 	private refFindRef: Ref<GraphRefFinderElement> = createRef();
 	private resizeObserver?: ResizeObserver;
+	private pendingContainerWidthFrame?: number;
 	// Stable `keyFunction` + `layout` so the virtualizer never re-runs its (async) layout-config
 	// chain on incidental updates. `renderItem` is deliberately RE-created each render (see
 	// render()) so the virtualizer re-renders visible rows when per-row state (selection, focus,
@@ -1729,16 +1793,28 @@ export class GlCommitGraph extends LitElement {
 			// OWN entry for the container width rather than trusting entry order — a virtualizer-only resize
 			// would otherwise report the scroller's width as the container's.
 			const self = entries.find(e => e.target === this);
-			const width = self?.contentRect.width ?? this.containerWidth;
-			if (width !== this.containerWidth) {
-				this.containerWidth = width;
-				// Abort any in-flight reveal slide: a resize re-solves the grouped cap/widths, and the
-				// armed width transition would ease those (then snap mid-flight on disarm) instead of
-				// tracking the resize 1:1. (A PENDING debounced reveal stays armed — it re-evaluates
-				// against the resized cap when it fires, which is exactly right.)
-				this.cancelLaneReveal();
+			if (self != null) {
+				const width = self.contentRect.width;
+				if (this.pendingContainerWidthFrame != null) {
+					cancelAnimationFrame(this.pendingContainerWidthFrame);
+					this.pendingContainerWidthFrame = undefined;
+				}
+				if (width !== this.containerWidth) {
+					const current = this.containerWidth;
+					if (
+						current > 0 &&
+						this.activeRevealSha == null &&
+						width < listAutoBelow !== current < listAutoBelow
+					) {
+						this.pendingContainerWidthFrame = requestAnimationFrame(() => {
+							this.pendingContainerWidthFrame = undefined;
+							this.applyContainerWidth(width);
+						});
+					} else {
+						this.applyContainerWidth(width);
+					}
+				}
 			}
-			// The scrollbar gutter can change with the container size.
 			this.measureScrollbarWidth();
 			// Cache the scroller viewport height — it only changes on resize, so per-frame readers (the
 			// minimap day-range) use the cache instead of forcing layout with a live clientHeight read.
@@ -1827,7 +1903,12 @@ export class GlCommitGraph extends LitElement {
 		this._peekOpen = false;
 		this.resizeObserver?.disconnect();
 		this.resizeObserver = undefined;
+		if (this.pendingContainerWidthFrame != null) {
+			cancelAnimationFrame(this.pendingContainerWidthFrame);
+			this.pendingContainerWidthFrame = undefined;
+		}
 		this.virtualizerRef.value?.removeEventListener('scroll', this.onScroll);
+		this._heldScrollTop = undefined;
 		this.clearScrolling.cancel();
 		this.scanVisibleRangeDebounced.cancel();
 		if (this.avatarErrorFlushTimer != null) {
@@ -3854,42 +3935,42 @@ export class GlCommitGraph extends LitElement {
 		if (target == null) return;
 
 		this._pendingScrollAnchorTop = undefined;
-		// Every application supersedes any retry still in flight — including one that lands CLEANLY, which
-		// schedules no retry of its own. Bumping only when a retry is scheduled would leave the older
-		// generation current, so that older retry would still pass its guard and drag the viewport back.
+		// KEEP: bump on every application, a clean landing included, or an older retry still drags the view back.
 		const generation = ++this._scrollAnchorGeneration;
 
-		// A deliberate reveal wins (scrollToSha also clears this) — don't fight a jump-to-row.
 		if (this._pendingRevealSha != null) return;
 
 		const scroller = this.virtualizerRef.value;
 		if (scroller == null) return;
 
-		if (scroller.scrollTop !== target) {
-			scroller.scrollTop = target;
-		}
-		// Mirror the write into the tracked position rather than waiting for the scroller's own scroll event
-		// (which doesn't fire until the next rendering opportunity) — until it lands, `revealIndexNearest`
-		// would judge visibility from the pre-anchor offset and a rows update would measure its insert-above
-		// correction from it.
-		const landed = scroller.scrollTop;
+		const landed = this.holdScrollTop(scroller, target);
+		// KEEP: track the landing now; reveals and the next rows update read it before its scroll event fires.
 		this.trackViewportTop(landed);
 
-		// Rows arriving ABOVE the viewport push the target PAST the current scroll maximum, and the child
-		// virtualizer has not grown its spacer yet at this point — the write clamps short and the viewport
-		// jumps anyway, which is the whole thing this exists to prevent. Re-assert once the child commits.
-		// One retry only, and it re-checks the reveal guard because a jump-to-row can be armed in between.
+		// KEEP: one retry; a target past the old maximum clamps short until the child virtualizer grows.
 		if (landed !== target) {
 			void scroller.updateComplete.then(() => {
 				if (this._scrollAnchorGeneration !== generation || this._pendingRevealSha != null) return;
 
 				const el = this.virtualizerRef.value;
 				if (el != null && el.scrollTop !== target) {
-					el.scrollTop = target;
-					this.trackViewportTop(el.scrollTop);
+					this.trackViewportTop(this.holdScrollTop(el, target));
 				}
 			});
 		}
+	}
+
+	private holdScrollTop(scroller: LitVirtualizer, target: number): number {
+		const from = scroller.scrollTop;
+		if (from === target) return from;
+
+		scroller.scrollTop = target;
+		const landed = scroller.scrollTop;
+		if (landed !== from) {
+			this._lastScrollTop += landed - from;
+			this._heldScrollTop = landed;
+		}
+		return landed;
 	}
 
 	/** Bumped by every anchor application AND by every deliberate reveal write, so a pending anchor retry can
@@ -3909,6 +3990,7 @@ export class GlCommitGraph extends LitElement {
 	 *  viewport by whatever tall rows lie between the two positions. */
 	private _viewportTopUnitPos?: number;
 	private _viewportScrollTop = 0;
+	private _heldScrollTop?: number;
 	/** The row pitch the last update rendered at — the pitch-change trigger of the insert-above correction
 	 *  compares the next update's `rowHeight` against it. 0 until the first update. */
 	private _renderedRowHeight = 0;
@@ -5044,6 +5126,12 @@ export class GlCommitGraph extends LitElement {
 	private laneRevealSweep: LaneSweep | undefined;
 	// Placement the last render committed — the placement-change reveal cancel in updateRenderState.
 	private lastRevealPlacement: GraphPlacement | undefined;
+
+	private applyContainerWidth(width: number): void {
+		// KEEP: a resize re-solves grouped widths; an armed reveal transition would ease them instead of tracking 1:1.
+		this.containerWidth = width;
+		this.cancelLaneReveal();
+	}
 
 	// Abort an in-flight reveal slide: disarm the transition class + slide-end timer and drop the sweep
 	// range. Every path that takes over the offset (manual h-scroll, placement change, resize) routes here
@@ -8738,6 +8826,7 @@ export class GlCommitGraph extends LitElement {
 		// KEEP: after the flush; a find's later page-in batches move the row the flush already consumed itself on.
 		this.retryRefFindReveal();
 		this._chainLaneOverlay.syncDom(this.virtualizerRef.value);
+		this._tooltip.scheduleRefresh();
 		// KEEP: the measuring syncs below are self-gated; ungated, each would force a synchronous layout per update.
 		this.syncChangesOptIn();
 		this.checkWipFitConvergence();
@@ -9633,60 +9722,46 @@ export class GlCommitGraph extends LitElement {
 		return this._lastScrollTime === 0 || now - this._lastScrollTime > GlCommitGraph.scrollIdleMs;
 	}
 	private onScroll = (event: Event): void => {
-		// A peeked card is anchored to a real row ELEMENT, and scrolling the row cursor out of view
-		// virtualizes that element away — leaving the card stranded on a detached (soon recycled) node.
-		// Only a wheel/drag scroll gets here with the cursor unmoved; keyboard moves re-anchor instead.
 		if (this._peekOpen && this.activeRowElement() == null) {
 			this.schedulePeekReanchor();
 		}
 
-		// HEAD pill tracks the live scroll position (cheap: a Map lookup + compare; sets state only on
-		// an edge-cross). Runs every scroll, BEFORE the is-scrolled threshold early-return below.
 		this.updateHeadPillDirection();
 		this.updatePinnedPillDirection();
 
-		// Velocity feeds the prefetch distance — track it every scroll (before the threshold early-return,
-		// which returns during sustained scroll once past 4px).
 		const scrollTop = (event.target as HTMLElement).scrollTop;
-		// Teleport-class jump: well past one viewport since the LAST sample (read before trackScrollVelocity
-		// advances it) means the new rendered range shares nothing with the old. Engage skeleton rows only on
-		// the SECOND consecutive teleport — a lone jump (scrollbar track click, a reveal) renders
-		// its landing full-cost as before, while a sustained scrollbar drag goes cheap from its second tick.
-		// The 1.5× / raised floor keeps FAST WHEEL SPINS (which can exceed a viewport per frame) rendering
-		// full rows — only genuine scrollbar-drag deltas qualify; full rows keep up fine below that.
-		const viewportH = Math.max(this.scrollerClientHeight * 1.5, 900);
-		if (Math.abs(scrollTop - this._lastScrollTop) >= viewportH) {
-			const now = performance.now();
-			if (now - this._lastTeleportTime < GlCommitGraph.scrollIdleMs) {
-				this.skeletonScroll = true;
+		const held = scrollTop === this._heldScrollTop;
+		this._heldScrollTop = undefined;
+		if (held) {
+			this._lastScrollTop = scrollTop;
+		} else {
+			// KEEP: a lone jump and fast wheel spins must render full rows; only a sustained drag goes skeleton.
+			const viewportH = Math.max(this.scrollerClientHeight * 1.5, 900);
+			if (Math.abs(scrollTop - this._lastScrollTop) >= viewportH) {
+				const now = performance.now();
+				if (now - this._lastTeleportTime < GlCommitGraph.scrollIdleMs) {
+					this.skeletonScroll = true;
+				}
+				this._lastTeleportTime = now;
 			}
-			this._lastTeleportTime = now;
+			if (this.skeletonScroll) {
+				this.settleSkeletonScroll();
+			}
+			this.trackScrollVelocity(scrollTop);
 		}
-		if (this.skeletonScroll) {
-			this.settleSkeletonScroll();
-		}
-		this.trackScrollVelocity(scrollTop);
 		this.trackViewportTop(scrollTop);
 
-		// Rows passing under a stationary cursor flip hover-driven state while scrolling — suppress row
-		// transitions so those don't fire as spurious fades trailing the scroll; a short settle re-enables
-		// them so genuine interaction still animates. The burst start also tears down any open hover card.
-		this.markScrolling();
+		if (!held) {
+			this.markScrolling();
+		}
 
 		const stickyTimeline = this._stickyTimeline;
 		if (stickyTimeline != null && this.config?.stickyTimeline !== false) {
-			// CSSOM-only expand-while-scrolling — classList + a debounced idle-clear, no reactive state,
-			// so a scroll burst never triggers a render on its own.
-			stickyTimeline.markScrolling();
-			// Bucket must ALSO be re-derived here, not just from onRangeChanged: the virtualizer's
-			// materialized range (and its rangeChanged event) stops advancing once the render buffer
-			// already covers the destination, so an incremental scroll within an already-buffered range
-			// would otherwise leave the bucket frozen. O(1) index math + one array access — no DOM read
-			// beyond the `scrollTop` this handler already has; the @state write inside stays edge-gated
-			// (bucket-key changes only), so this doesn't turn scrolling into a render-per-frame path.
+			if (!held) {
+				stickyTimeline.markScrolling();
+			}
+			// KEEP: re-derive on every scroll, not only on rangeChanged, or the bucket freezes within the buffer.
 			stickyTimeline.updateFromScrollTop(scrollTop);
-			// The topmost row (same index) can change independently of the bucket (an adjacent row within
-			// the same bucket) — re-check the yield every scroll too, reusing the same `scrollTop`.
 			stickyTimeline.updateYield(scrollTop);
 		}
 
@@ -9713,9 +9788,6 @@ export class GlCommitGraph extends LitElement {
 		this._viewportTopSha = rows[index]?.sha;
 	}
 
-	// Re-park the viewport after rows were inserted above it. A pure write — the target was computed from a
-	// unit-position delta and the scroll position tracked off scroll events, so nothing here measures the DOM.
-	// A deliberate reveal still wins; it owns the viewport until it has flushed.
 	private applyPendingViewportTop(): void {
 		const target = this._pendingViewportTop;
 		if (target == null) return;
@@ -9725,38 +9797,29 @@ export class GlCommitGraph extends LitElement {
 		this._pendingViewportTop = undefined;
 		this._pendingViewportTopIndex = undefined;
 		this._pendingViewportTopUnitPos = undefined;
-		// Supersede any retry still in flight, including one scheduled by a cleanly-landing application —
-		// same reasoning as `applyPendingScrollAnchor`, whose generation this deliberately shares so a reveal
-		// or an anchor correction and this one can't fight each other across frames.
+		// KEEP: shares the anchor's generation and bumps on every application, so neither retry outlives the other.
 		const generation = ++this._scrollAnchorGeneration;
-		// Bailing leaves `_viewportTopIndex` where it was, so the shift this correction skipped is still
-		// carried in the NEXT update's delta (or superseded outright once the reveal scrolls and re-tracks).
+		// KEEP: bail before committing the index, so the next update's delta still carries this skipped shift.
 		if (this._pendingRevealSha != null) return;
 
 		const scroller = this.virtualizerRef.value;
 		if (scroller == null) return;
 
-		scroller.scrollTop = target;
+		const landed = this.holdScrollTop(scroller, target);
 		if (index != null) {
 			this._viewportTopIndex = index;
 			this._viewportTopUnitPos = unitPos;
 		}
-		// Only mirror what the scroller ACTUALLY took. Rows arriving above a viewport near the old scroll
-		// maximum push the target past it before the child virtualizer has grown its spacer, so the write
-		// clamps short — recording the unreachable target would leave every later delta measured from a
-		// position the viewport never occupied.
-		this._viewportScrollTop = scroller.scrollTop;
+		// KEEP: record what the scroller took, never the target; a clamped write would skew every later delta.
+		this._viewportScrollTop = landed;
 
-		// Clamped short → re-assert once the child commits its new size, exactly like the anchor path. One
-		// retry, re-checking the reveal guard because a jump-to-row can be armed in between.
-		if (scroller.scrollTop !== target) {
+		if (landed !== target) {
 			void scroller.updateComplete.then(() => {
 				if (this._scrollAnchorGeneration !== generation || this._pendingRevealSha != null) return;
 
 				const el = this.virtualizerRef.value;
 				if (el != null && el.scrollTop !== target) {
-					el.scrollTop = target;
-					this._viewportScrollTop = el.scrollTop;
+					this._viewportScrollTop = this.holdScrollTop(el, target);
 				}
 			});
 		}
@@ -9799,8 +9862,6 @@ export class GlCommitGraph extends LitElement {
 		);
 	}
 
-	// Toggles `is-scrolling` on the virtualizer for the duration of an active scroll (idempotent add per event;
-	// a trailing debounce removes it once scrolling settles). See onScroll for why.
 	private readonly clearScrolling = debounce((): void => {
 		this.virtualizerRef.value?.classList.remove('is-scrolling');
 	}, 120);

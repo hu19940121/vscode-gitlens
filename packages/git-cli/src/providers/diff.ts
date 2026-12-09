@@ -27,7 +27,7 @@ import type {
 } from '@gitlens/git/providers/diff.js';
 import type { DisposableTemporaryGitIndex } from '@gitlens/git/providers/staging.js';
 import type { DiffRange, RevisionUri } from '@gitlens/git/providers/types.js';
-import type { GitErrorHandling } from '@gitlens/git/run.types.js';
+import type { GitCommandPriority, GitErrorHandling } from '@gitlens/git/run.types.js';
 import { toLiteralPathspecMatcher } from '@gitlens/git/utils/fileStatus.utils.js';
 import {
 	getRevisionRangeParts,
@@ -46,9 +46,21 @@ import { fromUri, toFsPath } from '@gitlens/utils/uri.js';
 import type { CliGitProviderInternal } from '../cliGitProvider.js';
 import type { GitResult } from '../exec/exec.types.js';
 import type { Git } from '../exec/git.js';
-import { batchLiteralPathspecs, gitConfigsDiff, gitConfigsLog, GitError, GitErrors } from '../exec/git.js';
+import {
+	batchLiteralPathspecs,
+	getLazyFetchEnv,
+	gitConfigsDiff,
+	gitConfigsLog,
+	GitError,
+	GitErrors,
+} from '../exec/git.js';
 import type { LogParsedFile } from '../parsers/logParser.js';
-import { getShaAndFileRangeLogParser, getShaAndFileSummaryLogParser } from '../parsers/logParser.js';
+import {
+	getShaAndFileRangeLogParser,
+	getShaAndFileSummaryLogParser,
+	getShaAndStatsLogParser,
+} from '../parsers/logParser.js';
+import { withUntrackedInSubmodules } from './config.js';
 
 export class DiffGitSubProvider implements GitDiffSubProvider {
 	constructor(
@@ -63,7 +75,12 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 		repoPath: string,
 		to?: string,
 		from?: string,
-		options?: { uris?: (string | Uri)[]; includeUntracked?: boolean; errors?: GitErrorHandling },
+		options?: {
+			uris?: (string | Uri)[];
+			includeUntracked?: boolean;
+			errors?: GitErrorHandling;
+			lazyFetch?: boolean;
+		},
 		_cancellation?: AbortSignal,
 	): Promise<GitDiffShortStat | undefined> {
 		const scope = getScopedLogger();
@@ -85,6 +102,7 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 					cwd: repoPath,
 					configs: await this.git.getDiffReadConfigs(),
 					errors: options?.errors === 'throw' ? 'throw' : undefined,
+					env: getLazyFetchEnv(options?.lazyFetch),
 				},
 				'diff',
 				'--shortstat',
@@ -123,6 +141,46 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 	}
 
 	@debug({ quiet: true })
+	async getChangedFilesCountByCommit(
+		repoPath: string,
+		shas: readonly string[],
+		options?: { priority?: GitCommandPriority; lazyFetch?: boolean },
+		cancellation?: AbortSignal,
+	): Promise<Map<string, GitDiffShortStat>> {
+		const stats = new Map<string, GitDiffShortStat>();
+		if (!shas.length) return stats;
+
+		const parser = getShaAndStatsLogParser();
+		const result = await this.git.run(
+			{
+				cwd: repoPath,
+				configs: [...(await this.git.getDiffReadConfigs()), ...gitConfigsLog],
+				stdin: shas.join('\n'),
+				errors: 'throw',
+				cancellation: cancellation,
+				env: getLazyFetchEnv(options?.lazyFetch),
+				...(options?.priority != null ? { priority: options.priority } : undefined),
+			},
+			'log',
+			'--no-walk',
+			'--stdin',
+			(await this.git.supports('git:log:diff-merges')) ? '--diff-merges=first-parent' : '-m',
+			'--first-parent',
+			'--root',
+			'--no-ext-diff',
+			...parser.arguments,
+			'--',
+		);
+
+		for (const entry of parser.parse(result.stdout)) {
+			if (!stats.has(entry.sha)) {
+				stats.set(entry.sha, entry.stats);
+			}
+		}
+		return stats;
+	}
+
+	@debug({ quiet: true })
 	async getDiff(
 		repoPath: string,
 		to: string,
@@ -135,19 +193,18 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 			similarityThreshold?: number;
 			uris?: (string | Uri)[];
 			paths?: string[];
+			untrackedInSubmodules?: boolean;
 			errors?: GitErrorHandling;
 		},
 		_cancellation?: AbortSignal,
 	): Promise<GitDiff | undefined> {
 		const scope = getScopedLogger();
-		// `paths` are literal and exact; an empty list asks for no files rather than all of them
 		const literalPaths = options?.paths;
 		if (literalPaths != null && !literalPaths.length) return undefined;
 
 		// An external diff tool (`diff.external` or a `diff=<driver>` attribute's command) would replace the patch
 		const args = [`-U${options?.context ?? 3}`, '--no-ext-diff'];
 
-		// Left to `diff.renames` unless the caller says which
 		if (options?.renames === true) {
 			const similarityThreshold = options.similarityThreshold ?? this.context.config?.commits.similarityThreshold;
 			args.push(`-M${similarityThreshold == null ? '' : `${similarityThreshold}%`}`);
@@ -174,16 +231,19 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 
 		let contents: string;
 		try {
+			let configs = await this.git.getDiffReadConfigs();
+			if (options?.untrackedInSubmodules && (to === uncommitted || to === '' || (!hasFrom && isHead(to)))) {
+				configs = await withUntrackedInSubmodules(this.provider, repoPath, configs);
+			}
 			const runOptions = {
 				cwd: repoPath,
-				configs: await this.git.getDiffReadConfigs(),
+				configs: configs,
 				errors: 'throw',
 				env: options?.index?.env,
 			} as const;
 
 			if (literalPaths != null) {
-				// One run per batch keeps each command line inside the OS limit (a rename whose sides fall in
-				// different batches reads as a delete and an add)
+				// KEEP: a rename whose sides fall in different batches reads as a delete and an add
 				const results = await Promise.all(
 					Array.from(batchLiteralPathspecs(literalPaths, ['diff', ...args]), batch =>
 						this.git.run(runOptions, 'diff', ...args, '--', ...batch),
@@ -198,7 +258,6 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 			// Before its first commit HEAD names nothing, so a diff from it fails; the empty tree is what it is against
 			if (isHead(from) && (await isUnbornHeadFailure(this.provider, repoPath, ex))) {
 				const emptyTree = await this.provider.revision.getEmptyTreeSha(repoPath);
-				// With no `from`, a `to` of HEAD means the working tree against HEAD, so it is the empty tree alone
 				const retried = await this.getDiff(
 					repoPath,
 					!hasFrom && isHead(to) ? '' : to,
@@ -238,6 +297,7 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 			similarityThreshold?: number;
 			uris?: (string | Uri)[];
 			paths?: string[];
+			untrackedInSubmodules?: boolean;
 			errors?: GitErrorHandling;
 		},
 		cancellation?: AbortSignal,
@@ -282,13 +342,21 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 			paths?: string[];
 			renameLimit?: number;
 			similarityThreshold?: number;
+			untrackedInSubmodules?: boolean;
 			errors?: GitErrorHandling;
+			lazyFetch?: boolean;
 		},
 	): Promise<GitFile[] | undefined> {
 		try {
+			const paths = options?.paths;
+			if (paths != null && !paths.length) return undefined;
+
 			const similarityThreshold =
 				options?.similarityThreshold ?? this.context.config?.commits.similarityThreshold;
-			const diffConfigs = await this.git.getDiffReadConfigs();
+			let diffConfigs = await this.git.getDiffReadConfigs();
+			if (options?.untrackedInSubmodules && !ref2 && !isRevisionRange(ref1OrRange)) {
+				diffConfigs = await withUntrackedInSubmodules(this.provider, repoPath, diffConfigs);
+			}
 			const configs =
 				options?.renameLimit != null
 					? [...diffConfigs, '-c', `diff.renameLimit=${options.renameLimit}`]
@@ -306,16 +374,10 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 				ref2 ? ref2 : undefined,
 			];
 
-			// `paths` are literal and exact; an empty list asks for no files rather than all of them
-			const paths = options?.paths;
-			if (paths != null && !paths.length) return undefined;
-
 			let stdouts: string[];
 			try {
 				if (paths != null) {
 					const prefix = args.filter((a): a is string => a != null);
-					// One run per batch keeps each command line inside the OS limit (a rename whose sides fall in
-					// different batches reads as a delete and an add)
 					const results = await Promise.all(
 						Array.from(batchLiteralPathspecs(paths, prefix), batch =>
 							this.git.run(
@@ -323,6 +385,7 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 									cwd: repoPath,
 									configs: configs,
 									errors: options?.errors === 'throw' ? 'throw' : undefined,
+									env: getLazyFetchEnv(options?.lazyFetch),
 								},
 								...args,
 								'--',
@@ -333,7 +396,12 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 					stdouts = results.map(r => r.stdout);
 				} else {
 					const result = await this.git.run(
-						{ cwd: repoPath, configs: configs, errors: options?.errors === 'throw' ? 'throw' : undefined },
+						{
+							cwd: repoPath,
+							configs: configs,
+							errors: options?.errors === 'throw' ? 'throw' : undefined,
+							env: getLazyFetchEnv(options?.lazyFetch),
+						},
 						...args,
 						'--',
 						options?.path ? options.path : undefined,
@@ -341,15 +409,14 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 					stdouts = [result.stdout];
 				}
 			} catch (ex) {
-				const retry = await this.getEmptyTreeRetry(repoPath, ref1OrRange, ref2, ex);
+				const retry = await this.getEmptyTreeRetry(repoPath, ref1OrRange, ref2, ex, options?.lazyFetch);
 				if (retry == null) throw ex;
 
 				return await this.getDiffStatus(repoPath, retry.ref1OrRange, retry.ref2, options);
 			}
 
 			const files: GitFile[] = [];
-			// Overlapping paths (a folder and a file inside it, or one listed twice) in different batches report a
-			// file once per batch
+			// KEEP: overlapping paths in different batches report a file once per batch
 			const listed = stdouts.length > 1 ? new Set<string>() : undefined;
 			for (const stdout of stdouts) {
 				if (!stdout) continue;
@@ -364,9 +431,6 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 				}
 			}
 
-			// Merge in untracked files when the comparison involves the working tree.
-			// Skip when `filters` excludes additions (untracked entries are semantically 'A'/added),
-			// or when `path` is a non-exact pathspec we can't reliably match against the untracked list.
 			if (
 				options?.includeUntracked &&
 				ref2 == null &&
@@ -401,17 +465,13 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 		}
 	}
 
-	/**
-	 * What to diff instead when a status read fails only because there is nothing to diff from: an unborn `HEAD`
-	 * (before the first commit) or a root commit's missing parent. Both are the empty tree, as `getDiff` treats them.
-	 */
 	private async getEmptyTreeRetry(
 		repoPath: string,
 		ref1OrRange: string | GitRevisionRange,
 		ref2: string | undefined,
 		ex: unknown,
+		lazyFetch: boolean | undefined,
 	): Promise<{ ref1OrRange: string; ref2: string | undefined } | undefined> {
-		// Before its first commit HEAD names nothing, so a diff from it fails
 		if ((isHead(ref1OrRange) || isHead(ref2)) && (await isUnbornHeadFailure(this.provider, repoPath, ex))) {
 			const emptyTree = await this.provider.revision.getEmptyTreeSha(repoPath);
 			return {
@@ -420,29 +480,26 @@ export class DiffGitSubProvider implements GitDiffSubProvider {
 			};
 		}
 
-		// A root commit has no `<sha>^` to diff from
 		let parent = ref1OrRange;
 		let commit = ref2;
 		if (commit == null) {
-			// `isRevisionRange` and `getRevisionRangeParts` don't accept the `^` and `~` suffixes of a parent, and only a
-			// two-dot range diffs the parent against the commit
+			// KEEP: a regex, not `isRevisionRange`, so a parent's `^` or `~1` suffix still matches
 			const match = /^(.+?)\.\.(?!\.)(.+)$/.exec(ref1OrRange);
 			if (match == null) return undefined;
 
 			[, parent, commit] = match;
 		}
 		if (!commit || (parent !== `${commit}^` && parent !== `${commit}~1`)) return undefined;
-		if (!(await this.isRootCommit(repoPath, commit))) return undefined;
+		if (!(await this.isRootCommit(repoPath, commit, lazyFetch))) return undefined;
 
 		return { ref1OrRange: await this.provider.revision.getEmptyTreeSha(repoPath), ref2: commit };
 	}
 
-	/** Whether `commit` has no parent, told from the history rather than from a failure's text. */
-	private async isRootCommit(repoPath: string, commit: string): Promise<boolean> {
+	private async isRootCommit(repoPath: string, commit: string, lazyFetch?: boolean): Promise<boolean> {
 		try {
-			// `rev-list --parents` prints the commit followed by its parents, so a lone sha is a commit with none
+			// SEE: `rev-list --parents` prints a root commit's sha alone (`git rev-list --parents -n 1 <root>`, git 2.56.1)
 			const result = await this.git.run(
-				{ cwd: repoPath, errors: 'throw' },
+				{ cwd: repoPath, errors: 'throw', env: getLazyFetchEnv(lazyFetch) },
 				'rev-list',
 				'--parents',
 				'-n',

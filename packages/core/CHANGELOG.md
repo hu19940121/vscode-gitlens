@@ -10,6 +10,116 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 - Adds an optional `options.force` to `createTag` on the git tags sub-provider, passing `--force` to `git tag` so an existing tag can be moved (git, git-cli) ([#4256](https://github.com/gitkraken/vscode-gitlens/issues/4256))
 
+### Fixed
+
+- Fixes `parseGitRemoteUrl` returning no host for an SSH remote written as `host:path` without a user, such as an SSH host alias `myalias:org/repo.git`. It now parses like `user@host:path`, while one-letter Windows drive prefixes (`C:\path`, `C:/path`) and `scheme://` URLs still don't match (git) ([#6564](https://github.com/gitkraken/vscode-gitlens/issues/6564))
+
+## [0.70.8] - 2026-12-07
+
+### Fixed
+
+- Fixes `getCommitPatchIds` caching "no patch id" for a full SHA not fetched yet, so the commit had no id even after a fetch (git-cli)
+
+## [0.70.7] - 2026-12-06
+
+### Added
+
+- Adds `lazyFetch?: boolean` to `getPotentialMergeConflicts`, as on `getDiffStatus`; a read git refuses to download for answers the new `ConflictDetectionErrorReason` `'lazyFetchDisabled'` and is never cached (git, git-cli)
+- Adds `errors?: 'throw'` to `getCommitPatchIds` and `getDiffPatchId`, so a failed read rejects instead of answering `undefined`: with `LazyFetchRefusedError` when `lazyFetch: false` made git refuse a download, otherwise with its own error. Input they refuse before running git, an unsupported `verbatim` and a result over `limit` still answer `undefined` (git, git-cli)
+
+### Changed
+
+- **Breaking (git, git-cli)** — `getPotentialMergeConflicts` takes `options` before `cancellation`: `getPotentialMergeConflicts(repoPath, branch, targetBranch, options?, cancellation?)`. A caller passing a cancellation positionally must pass `undefined` for `options` first. `ConflictDetectionErrorReason` gains `'lazyFetchDisabled'`, which breaks a host's exhaustive `switch` or `Record` over it
+
+## [0.70.6] - 2026-12-06
+
+### Added
+
+- Adds `lazyFetch?: boolean` to `getDiffStatus`, `getChangedFilesCount`, `getChangedFilesCountByCommit`, `getCommitPatchIds` and `getDiffPatchId`; `false` keeps git from downloading missing objects in a partial clone, so the read fails instead, as it would offline (git 2.45+; older git downloads regardless) (git, git-cli)
+
+### Fixed
+
+- Fixes delegated ignore handling turning off with `extensions.worktreeConfig`, which `git sparse-checkout init` sets, by reading and watching the checkout's own `config.worktree`. A checkout with `index.sparse` still gets no ignore watch inputs, since listing its tracked-but-ignored paths expands the sparse index (about 1 s per index change at 400k files); the `.gitignore` listing and conflicted-file reads pass `--sparse` (git 2.35+), so they no longer expand a sparse index whose working tree matches its cone (git, git-cli)
+
+## [0.70.5] - 2026-12-06
+
+### Added
+
+- Adds `untrackedInSubmodules?: boolean` to `getDiff` and `getParsedDiff`, as on `getDiffStatus`, so a submodule holding only untracked files reads as a `Subproject commit … -dirty` hunk; applied only when the diff reads the working tree (git, git-cli)
+
+## [0.70.4] - 2026-12-06
+
+### Added
+
+- Adds `untrackedInSubmodules?: boolean` to `hasWorkingChanges` and `getDiffStatus`. With it, a submodule whose only change is untracked files counts as modified, as `git status` reports it; a `diff.ignoreSubmodules` the user set decides instead, and a submodule's own `submodule.<name>.ignore` still applies. Off by default, matching `git diff` (git, git-cli)
+
+### Fixed
+
+- Fixes a worktree summary with `summaryDirtyFromStatus` flipping its dirty flag for a submodule holding only untracked files as its working tree's watch state changed or as it was subscribed: reads without a status now count such a submodule as dirty too, as the status does (git, git-cli)
+
+## [0.70.3] - 2026-12-06
+
+### Fixed
+
+- Fixes concurrent git reads that differ only in a `-c` config, such as two `getDiffStatus` calls with different `renameLimit`s, sharing one git process and both getting its answer; cached results are likewise kept apart by their configs (git-cli)
+- Fixes `getStatus` with `reuseGeneration` reusing an outdated status for up to a poll interval (60 seconds by default) after git ran outside core, while the checkout's `.git` directory is polled in place of its watcher. `RepositoryWatchService.isWorkingTreeWatched` is now `false` while `getWatchMode` is `'poll'`, so such a checkout runs git for each status read and its summary's dirty read, and `createCliGitService` advances the status generation as the watch mode changes (git, git-cli)
+
+## [0.70.2] - 2026-12-06
+
+### Fixed
+
+- Fixes a subscribed worktree summary with `summaryDirtyFromStatus` reading a full `git status` on every working-tree change, where it used to run `git diff --quiet`, while its working tree isn't reliably watched (a polled or `unreliable` watcher, or one still starting). It can't share the host's status then, so it reads the dirty flag as it does without `summaryDirtyFromStatus` (git)
+
+## [0.70.1] - 2026-12-05
+
+### Fixed
+
+- Fixes `getStatus` with `reuseGeneration` returning an outdated status, possibly forever, for a checkout nothing watches, since nothing advances its status generation. It now reuses a read only while the checkout's working tree and git directory are reliably watched, as answered by the new `Cache.setStatusReuseGate`, which `createCliGitService` sets from the new `RepositoryWatchService.isWorkingTreeWatched`; with no gate set it always reads. A checkout watched again advances its status generation, so a status read before the gap isn't reused after it: `onDidChangeWorkingTree` also fires as a working tree's watch goes live and reliable (git, git-cli)
+
+## [0.70.0] - 2026-12-05
+
+### Added
+
+- Adds `reuseGeneration?: boolean` to `getStatus`. With it, a read answers without running git from one with the same options, also made with it, that already settled in the current status generation. Without it, reads stay point-in-time. It is meant for callers the watcher drives, since the watcher advances the generation on every working-tree change (git, git-cli)
+- Adds `summaryDirtyFromStatus` to `createCliGitService` (and `dirtyFromStatus` to `WorktreeSummaryServiceOptions`). With it, a subscribed worktree's summary reads its dirty flag with `git status --porcelain=v2 -unormal` (through `getStatus` with `reuseGeneration`), not `git diff --quiet HEAD` plus `ls-files --others`. A host that also calls `getStatus({ untracked: 'normal', reuseGeneration: true })` on each working-tree change then costs one status per change instead of two reads; on a 13k-file checkout the dirty re-read was a third of all git processes per change. Off by default, since a full status costs more than the early-exiting `git diff --quiet` unless the host shares it. With it, a submodule holding only untracked files makes a subscribed summary dirty, as `git status` reports it (git, git-cli)
+- Adds `getChangedFilesCountByCommit(repoPath, shas, options?: { priority }, cancellation?)` to the diff provider: each commit's `--shortstat` against its first parent for many commits in one `git log` process, where `getChangedFilesCount` runs one `git diff` per commit (git, git-cli)
+
+### Changed
+
+- `refreshIndexAfterWrites` now also refreshes a checkout's index when a `getStatus` read of the whole checkout finds entries git had to re-check, as git's trace2 output (`refresh/sum_lstat`) reports, beyond the files the status lists as changed in the working tree. This covers git run outside core, such as a `git worktree add` or `git checkout` from a terminal or an agent, which left status and diff reads at 350–620 ms on an 11.7k-file checkout until something rewrote the index; after a refresh they take ~10 ms. A read of a healthy index schedules none, so an outside `git add` or `git commit` costs a refresh only when it left entries git can't trust. Such a refresh waits until the checkout has had no such read for 2 seconds, runs at most once per checkout per 10 seconds, is skipped while a rebase, merge, cherry-pick or revert is paused, and, while reads find no more entries than it last ran for, is retried only after 30 seconds, doubling with each such refresh up to 30 minutes until a read finds none, so a refresh that failed or found the index locked still gets another try while entries no refresh clears, such as each clean submodule's, cost one twice an hour at most. A checkout with fewer than 1000 index entries, or with `core.preloadIndex` off, gets none (git-cli)
+
+## [0.69.0] - 2026-12-05
+
+### Added
+
+- Adds Asana task write discovery, point reads by GID or URL, creation, editing, completion, same-project section moves, and confirmed deletion to `IntegrationManager`; task receipts include the assignee and a subtask's inherited projects ([#6275](https://github.com/gitkraken/vscode-gitlens/issues/6275)).
+
+### Changed
+
+- Changes refreshed cloud integration sessions to report the scopes the GitKraken backend stores for the connection instead of the integration's default scopes ([#6275](https://github.com/gitkraken/vscode-gitlens/issues/6275)).
+
+## [0.68.0] - 2026-12-05
+
+### Added
+
+- Adds Trello card write discovery, creation, editing, same-board moves, archiving, restoration, and confirmed permanent deletion to `IntegrationManager` ([#6274](https://github.com/gitkraken/vscode-gitlens/issues/6274)).
+
+### Fixed
+
+- Preserves configured credentials when secret storage temporarily fails to read them.
+
+## [0.67.0] - 2026-12-05
+
+### Added
+
+- Adds Linear issue writes to `IntegrationManager`, including team and workflow discovery, create, edit, transition, and recoverable deletion. Linear point and batch reads now treat trashed issues as absent ([#6273](https://github.com/gitkraken/vscode-gitlens/issues/6273)).
+
+## [0.66.0] - 2026-12-04
+
+### Added
+
+- Adds GitLab Self-Managed merge request discovery and writes to `IntegrationManager`, including create, edit, close, reopen, direct merge and authorized permanent deletion. Operations use the selected account and installation and validate canonical project and merge request identities. Direct merge checks the current refs and project policy. Merge train projects report that direct merge is unavailable ([#6264](https://github.com/gitkraken/vscode-gitlens/issues/6264)).
+
 ## [0.65.0] - 2026-12-04
 
 ### Added
@@ -1606,7 +1716,21 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 - Initial release. Bundles `@gitlens/utils`, `@gitlens/git`, `@gitlens/git-cli`, `@gitlens/ai`, and `@gitlens/git-github` into a single core npm package with subpath exports.
 
-[unreleased]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.64.1...core
+[unreleased]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.8...core
+[0.70.8]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.7..releases/core/v0.70.8
+[0.70.7]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.6..releases/core/v0.70.7
+[0.70.6]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.5..releases/core/v0.70.6
+[0.70.5]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.4..releases/core/v0.70.5
+[0.70.4]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.3..releases/core/v0.70.4
+[0.70.3]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.2..releases/core/v0.70.3
+[0.70.2]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.1..releases/core/v0.70.2
+[0.70.1]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.70.0..releases/core/v0.70.1
+[0.70.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.69.0..releases/core/v0.70.0
+[0.69.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.68.0..releases/core/v0.69.0
+[0.68.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.67.0..releases/core/v0.68.0
+[0.67.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.66.0..releases/core/v0.67.0
+[0.66.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.65.0..releases/core/v0.66.0
+[0.65.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.64.1..releases/core/v0.65.0
 [0.64.1]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.64.0..releases/core/v0.64.1
 [0.64.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.63.0..releases/core/v0.64.0
 [0.63.0]: https://github.com/gitkraken/vscode-gitlens/compare/releases/core/v0.62.0..releases/core/v0.63.0

@@ -113,7 +113,7 @@ Ref metadata (upstream ahead/behind, pull requests, issues, and a host's own ass
 once, so a ref is asked for when it first scrolls into view. Answer with `addRefsMetadata(answered)`, which merges
 per ref id and type and keeps earlier answers, so an answer can carry only the types asked for (`null` for a type clears it; `null` for an id =
 asked, and there's none, and leaves earlier answers in place) and redraws only the rows those refs are on, then `settleMissingRefsMetadata(requested, answered)` so anything left unanswered is asked again with
-backoff. Assigning `refsMetadata` replaces the whole map, and `null` turns the feature off. To refresh answers, assign a map without them and increment `refsMetadataResetToken`, and the element asks again for whatever the new map lacks (an empty map needs no increment). `config.refsMetadataRange` widens what is asked for. `'rendered'` (the default) asks only for refs on rows in
+backoff. Assigning `refsMetadata` replaces the whole map, and `null` turns the feature off. To refresh answers for some refs, pass their new answers to `addRefsMetadata`: only the rows those refs are on redraw, and no reset is needed. To have the element ask again instead, assign a map without the answers to drop and increment `refsMetadataResetToken`, and the element asks again for whatever the new map lacks (an empty map needs no increment). `config.refsMetadataRange` widens what is asked for. `'rendered'` (the default) asks only for refs on rows in
 view. `'loaded'` also asks for the `pullRequest` type for every loaded row's refs, once per ref, so a marker drawn
 for every row (a minimap, say) has them; it costs one host lookup per loaded ref, where the default costs one per ref
 scrolled into view. The element uses `'loaded'` by itself while its own `pullRequests` scroll marker is enabled
@@ -124,9 +124,10 @@ pill. It is asked for only when the host lists `associated` in `enabledRefMetada
 item as a chip after the pull request and issue chips, and it behaves like them: its icon at rest, its icon and
 `title` in the expanded pill, a hover card, a single click firing `gl-graph-refdoubleclick` with `metadata.type`
 `associated`, and a place in the pill's accessible name. `label` is the chip's accessible name and falls back to
-`title`. `icon` is a `GraphHostIcon`: a codicon name (`link` when unset or empty), or a `GraphSvgIcon` of plain SVG data
-(`viewBox`, optional root `attrs`, and `nodes`, each a `path`, `circle`, `ellipse`, `rect`, `line`, `polyline` or
-`polygon` with its `attrs`). Only the attributes `GraphSvgAttrs` lists are drawn, and a node with any other tag is
+`title`. `action`, when set, is the verb a click performs ("Open task"): the hover card then leads with it, drops the
+icon and shows `title` on a smaller second line. `icon` is a `GraphHostIcon`: a codicon name (`link` when unset or
+empty), or a `GraphSvgIcon` of plain SVG data (`viewBox`, optional root `attrs`, and `nodes`, each a `path`,
+`circle`, `ellipse`, `rect`, `line`, `polyline` or `polygon` with its `attrs`). Only the attributes `GraphSvgAttrs` lists are drawn, and a node with any other tag is
 skipped. Set `fill` or `stroke` to `currentColor` to follow the theme. Reuse the same icon object across answers: the
 surface keeps one rendering per icon object, so treat an icon as immutable and send a new object to change it.
 
@@ -553,6 +554,12 @@ the host, so a host on a dark theme sets `color-scheme: dark` on the page or an 
 With no `color-scheme` set the graph uses the light values. The package never sets `color-scheme` itself. Set any
 other documented `--gl-graph-*` token to override a derived value.
 
+The keycap in a tooltip's second line (the modifier in the hints on the Open All Changes row action and a lane's fold
+chevron) reads `--gl-graph-tooltip-key-border`, `--gl-graph-tooltip-key-background`,
+`--gl-graph-tooltip-key-foreground` and `--gl-graph-tooltip-key-radius`. They are unset by default and fall back to
+values derived from `--gl-graph-border`, `--gl-graph-muted-foreground` and `--gl-graph-foreground`, and `0.3rem`.
+`themes/vscode.css` sets the colours from VS Code's keybinding label colours.
+
 Text drawn in a lane's colour (a ref pill's name, a row marker's label) is capped in lightness so a light lane stays
 readable on a light background. Set `--gl-graph-on-background-max-lightness` to the highest OKLab lightness that text
 may have; GitLens uses `0.47` on light themes and `0.43` on high contrast light. Unset, it is `1`, which leaves the
@@ -580,19 +587,21 @@ The graph decides what to recompute by comparing each property with its previous
 what a host keeps referentially stable between its own renders is what keeps the graph fast. Any changed property
 redraws the rows in view; the table says what else it costs.
 
-| A new value for                                                                                                                | Costs                                                                                                                                                                                      |
-| ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `profile`                                                                                                                      | Disposes and rebuilds every extension controller and adornment provider and drops every cached row adornment. Build it once, before mount, and never replace it.                           |
-| `rows`, `scope`, `excludeRefs`, `excludeTypes`, `includeOnlyRefs`, `downstreams`, `pinnedRef`, `hasRemotes`, `config.idLength` | Re-runs the engine over the rows: layout, edges, lanes and the scroll markers. A new `rows` array whose rows only changed payload (same commits and parents) skips the lane re-derivation. |
-| `wipStateById`, `currentUpstream`, `rowMarkerMergeTarget`, `currentBranch`                                                     | Drops every cached row adornment, so each visible row re-resolves its pills and host content. `wipStateById` also rebuilds the WIP stats.                                                  |
-| `refsMetadata`                                                                                                                 | Re-resolves only the rows whose refs' entries changed, compared entry by entry. To or from `null`, drops every cached row adornment and recomputes the scroll markers.                     |
-| `searchResults`, `selectedRows`, `columns`, `config`                                                                           | Rebuilds that input's own derived state (matched set, selection set, columns, date formatters). Fields of `config` are compared one by one where they drive anything heavier.              |
-| `avatars`, `rowsStats`, `rowActionsByRowSha`, `supportedRowActions`, `wipRowInfoByRowSha`, `keymap`, the callbacks             | Only the redraw (and, for `keymap`, moving its bindings; for `wipRowInfoByRowSha`, the scroll markers).                                                                                    |
+| A new value for                                                                                                                | Costs                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------------------------------------------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `profile`                                                                                                                      | Disposes and rebuilds every extension controller and adornment provider and drops every cached row adornment. Build it once, before mount, and never replace it.                                                                                                                 |
+| `rows`, `scope`, `excludeRefs`, `excludeTypes`, `includeOnlyRefs`, `downstreams`, `pinnedRef`, `hasRemotes`, `config.idLength` | Re-runs the engine over the rows: layout, edges, lanes and the scroll markers. A new `rows` array whose rows only changed payload (same commits and parents) skips the lane re-derivation, and a new `excludeRefs` or `includeOnlyRefs` map with the same entries costs nothing. |
+| `wipStateById`, `currentUpstream`, `rowMarkerMergeTarget`, `currentBranch`                                                     | Drops every cached row adornment, so each visible row re-resolves its pills and host content. `wipStateById` also rebuilds the WIP stats.                                                                                                                                        |
+| `refsMetadata`                                                                                                                 | Re-resolves only the rows whose refs' entries changed, compared entry by entry. To or from `null`, drops every cached row adornment and recomputes the scroll markers.                                                                                                           |
+| `searchResults`, `selectedRows`, `columns`, `config`                                                                           | Rebuilds that input's own derived state (matched set, selection set, columns, date formatters). Fields of `config` are compared one by one where they drive anything heavier.                                                                                                    |
+| `avatars`, `rowsStats`, `rowActionsByRowSha`, `supportedRowActions`, `wipRowInfoByRowSha`, `keymap`, the callbacks             | Only the redraw (and, for `keymap`, moving its bindings; for `wipRowInfoByRowSha`, the scroll markers).                                                                                                                                                                          |
 
 So a host passes the same object or array again when nothing in it changed, and builds a new one only when it did.
-Copying a store into fresh objects on every host render (`rows={[...rows]}`, `excludeRefs={{ ...filters }}`)
+Copying a store into fresh objects on every host render (`rows={[...rows]}`, `excludeTypes={{ ...types }}`)
 re-runs the engine each time. `vscode` and `headerMenu` are the exception: they are compared field by field, so an
-inline object literal is fine. Mutating an array or object in place is never seen.
+inline object literal is fine. `includeOnlyRefs` and `excludeRefs` are compared entry by entry, so a new map with the
+same entries costs nothing, and the element keeps the map it already has. Mutating an array or object in place is
+never seen, and that includes an entry (or its `except` list) carried into a new map.
 
 Host content in `rowAdornments` (and in `rowActionsByRowSha` statuses) is drawn on rows that slide under a resting
 pointer while the list scrolls. The graph turns transitions off on its own row parts while scrolling, so they don't

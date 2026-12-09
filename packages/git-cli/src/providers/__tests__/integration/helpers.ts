@@ -306,6 +306,19 @@ export function addCommit(
 	execFileSync('git', ['commit', '-m', message], { cwd: repoPath, stdio: 'pipe', env: env });
 }
 
+export function addSubmodule(repoPath: string, sourcePath: string, name: string): void {
+	execFileSync('git', ['-c', 'protocol.file.allow=always', 'submodule', 'add', sourcePath, name], {
+		cwd: repoPath,
+		stdio: 'pipe',
+	});
+	const date = nextCommitDate();
+	execFileSync('git', ['commit', '-m', `Add ${name}`], {
+		cwd: repoPath,
+		stdio: 'pipe',
+		env: { ...process.env, GIT_COMMITTER_DATE: date, GIT_AUTHOR_DATE: date },
+	});
+}
+
 /**
  * Create a branch in the test repo.
  */
@@ -584,6 +597,7 @@ export function cloneTestRepo(
 		gitOptions?: GitOptions;
 		config?: GitServiceConfig;
 		depth?: number;
+		filter?: 'blob:none' | 'tree:0';
 		/** The clone's ref storage; `'reftable'` needs a git that supports it (see {@link supportsReftable}) */
 		refFormat?: 'reftable';
 		indexRefresh?: CliGitProviderOptions['indexRefresh'];
@@ -606,6 +620,17 @@ export function cloneTestRepo(
 				{
 					stdio: 'pipe',
 				},
+			);
+		} else if (options?.filter != null) {
+			execFileSync('git', ['config', 'uploadpack.allowFilter', 'true'], { cwd: originPath, stdio: 'pipe' });
+			execFileSync('git', ['config', 'uploadpack.allowAnySHA1InWant', 'true'], {
+				cwd: originPath,
+				stdio: 'pipe',
+			});
+			execFileSync(
+				'git',
+				['clone', ...refFormat, `--filter=${options.filter}`, '--no-checkout', `file://${originPath}`, dir],
+				{ stdio: 'pipe' },
 			);
 		} else {
 			execFileSync('git', ['clone', ...refFormat, originPath, dir], { stdio: 'pipe' });

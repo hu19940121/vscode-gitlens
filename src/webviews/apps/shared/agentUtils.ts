@@ -1,5 +1,10 @@
 import * as l10n from '@vscode/l10n';
-import { getAgentCapabilities, getAgentCapabilitiesByProviderId } from '@gitlens/agents/agentCapabilities.js';
+import {
+	getAgentCapabilities,
+	getAgentCapabilitiesByProviderId,
+	getAgentIcon,
+} from '@gitlens/agents/agentCapabilities.js';
+import type { CommitAgent, CommitAgentRole } from '@gitlens/git/models/commitAgent.js';
 import { getNumericFormat } from '@gitlens/utils/date.js';
 import type {
 	AgentSessionState,
@@ -48,25 +53,20 @@ export function canResolvePermission(
 	return category === 'needs-input' && permission != null && permission.resolvable !== false;
 }
 
-/** Identity glyph for the agent's provider. Rendered PLAIN — never phase-coloured, never carrying a
- *  badge: a logomark is a thin, radial thing (Claude's asterisk, Gemini's spark) and comes apart the
- *  moment something is punched through it or laid over it. Phase belongs on `gl-agent-mark`; this
- *  only says who.
- *
- *  Both id namespaces are tried, since callers pass either a `providerId` (`claudeCode`) or the CLI's
- *  hook-client id (`claude-code`). `cursor` — relayed by the CLI but with no descriptor GitLens can
- *  consume (see `areHooksOfferedForAgent`) — keeps its explicit glyph. An unknown id lands on the
- *  robot rather than falling back to the raw id the way the label does: a bogus label still reads as
- *  something, whereas a glyph name in neither font renders as tofu. */
+/** KEEP: render plain, never phase-coloured or badged; a logomark comes apart under an overlay. */
 export function agentProviderIcon(providerId: string | undefined): string {
-	if (!providerId) return 'robot';
+	return toWebviewIconName(getAgentIcon(providerId));
+}
 
-	const capabilities = getAgentCapabilitiesByProviderId(providerId) ?? getAgentCapabilities(providerId);
-	if (capabilities != null) return toWebviewIconName(capabilities.icon);
-
-	if (providerId === 'cursor') return 'cursor';
-
-	return 'robot';
+export function getCommitAgentRoleText(agent: CommitAgent): string {
+	switch (agent.role satisfies CommitAgentRole) {
+		case 'author':
+			return l10n.t('Authored by {0}', agent.name);
+		case 'coauthor':
+			return l10n.t('Co-authored with {0}', agent.name);
+		case 'committer':
+			return l10n.t('Committed by {0}', agent.name);
+	}
 }
 
 /** Converts a host `ThemeIcon` id from `AgentCapabilities.icon` into the `<code-icon>` name for the

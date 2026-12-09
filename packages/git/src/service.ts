@@ -91,7 +91,11 @@ export class GitService implements UnifiedDisposable {
 	 * and with it `options.readDirectory` lets it drop the reports of ignored worktrees (see
 	 * `WatchServiceOptions.readDirectory`).
 	 * `options.disposables` are disposed with the service.
-	 * `options.verifyBaseRemeasure` is for tests only (see `WorktreeSummaryServiceOptions.verifyBaseRemeasure`)
+	 * `options.verifyBaseRemeasure` is for tests only (see `WorktreeSummaryServiceOptions.verifyBaseRemeasure`).
+	 * `options.summaryDirtyFromStatus` is `WorktreeSummaryServiceOptions.dirtyFromStatus`; the caller must advance the
+	 * provider's status clock on the watch service's working-tree, repo-watched and watch-mode changes and set the cache's
+	 * status reuse gate (`Cache.setStatusReuseGate`), as `createCliGitService` does, or the dirty flag goes stale or is
+	 * read each time.
 	 */
 	static createSingleton(
 		watchingProvider?: FileWatchingProvider,
@@ -101,6 +105,7 @@ export class GitService implements UnifiedDisposable {
 			readDirectory?: (path: string) => Promise<readonly (readonly [string, number])[]>;
 			disposables?: readonly Disposable[];
 			verifyBaseRemeasure?: WorktreeSummaryServiceOptions['verifyBaseRemeasure'];
+			summaryDirtyFromStatus?: WorktreeSummaryServiceOptions['dirtyFromStatus'];
 		},
 	): GitService {
 		if (GitService._instance != null) {
@@ -113,6 +118,7 @@ export class GitService implements UnifiedDisposable {
 			options?.readFile,
 			options?.readDirectory,
 			options?.verifyBaseRemeasure,
+			options?.summaryDirtyFromStatus,
 			options?.disposables,
 		);
 		GitService._instance = instance;
@@ -149,6 +155,7 @@ export class GitService implements UnifiedDisposable {
 		readFile?: (path: string) => Promise<Uint8Array>,
 		readDirectory?: (path: string) => Promise<readonly (readonly [string, number])[]>,
 		verifyBaseRemeasure?: WorktreeSummaryServiceOptions['verifyBaseRemeasure'],
+		summaryDirtyFromStatus?: WorktreeSummaryServiceOptions['dirtyFromStatus'],
 		private readonly _disposables?: readonly Disposable[],
 	) {
 		if (watchingProvider != null) {
@@ -183,9 +190,9 @@ export class GitService implements UnifiedDisposable {
 				getRepository: repoPath => this.forRepo(repoPath),
 				onDidChangeMergeTargets: this.onDidChangeMergeTargets,
 				getCommonPath: repoPath => this.getProvider(repoPath)?.provider.getCommonPath?.(repoPath),
-				// The host's polling stat, when it configured polling, answers whether an unwatched index file moved
 				stat: watchPolling?.stat,
 				verifyBaseRemeasure: verifyBaseRemeasure,
+				dirtyFromStatus: summaryDirtyFromStatus,
 			});
 		}
 

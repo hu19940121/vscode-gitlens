@@ -80,7 +80,7 @@ import { requestJiraIssueByKey, requestJiraIssuesEtagFields } from './jiraIssueB
 import { JiraIssueWriteError } from './jiraIssueWriteErrors.js';
 import { JiraIssueWriter } from './jiraIssueWrites.js';
 import type { LinearIssueEtagNode } from './linearIssuesEtag.js';
-import { requestLinearIssuesEtagFields } from './linearIssuesEtag.js';
+import { requestLinearIssuesEtagFields, requestLinearIssueTrashed } from './linearIssuesEtag.js';
 import type { PagingMode } from './metadata.js';
 import { providersMetadata } from './metadata.js';
 import type {
@@ -129,6 +129,7 @@ import type {
 import { isRepoIdsInput } from './models.js';
 import { createProviderApiRequest } from './providerApiClient.js';
 import { isAzureProviderId, isProviderIssueNotFoundError, throwProviderError } from './providerErrors.js';
+import { getTrelloAuthHeaders, trelloBaseUrl } from './trelloApi.js';
 import {
 	collectProviderPagedResult,
 	mergeCollectionMetadata,
@@ -220,8 +221,6 @@ const azureDevOpsBaseUrl = 'https://dev.azure.com';
 const azureIdentityBatchSize = 100;
 /** Azure DevOps Services serves the identity APIs from its own host, below the organization like the main one. */
 const azureDevOpsIdentityBaseUrl = 'https://vssps.dev.azure.com';
-const trelloBaseUrl = 'https://api.trello.com';
-
 /**
  * Jira computes an issue's available transitions per issue, from the workflow and the reader's permissions, so a
  * list read at a page size of 100 pays for 100 of those in both server work and response payload. Nothing in this
@@ -252,12 +251,6 @@ type TrelloCardResponse = {
 	members?: TrelloMemberResponse[];
 	labels?: Array<{ color: string | null; id: string; name: string }>;
 };
-
-function getTrelloAuthHeaders(appKey: string, token: string): Record<string, string> {
-	return {
-		Authorization: `OAuth oauth_consumer_key="${appKey}", oauth_token="${token}"`,
-	};
-}
 
 function getTrelloMemberAvatarUrl(member: TrelloMemberResponse): string | null {
 	if (member.avatarUrl != null) return member.avatarUrl;
@@ -1647,6 +1640,17 @@ export class ProvidersApi implements Disposable {
 			return await requestLinearIssuesEtagFields(this.request, tokenWithInfo.accessToken, teamKey, numbers);
 		} catch (e) {
 			return this.handleProviderError<LinearIssueEtagNode[]>(tokenWithInfo, e);
+		}
+	}
+
+	async getLinearIssueTrashed(
+		tokenWithInfo: TokenWithInfo<IssuesCloudHostIntegrationId.Linear>,
+		id: string,
+	): Promise<boolean> {
+		try {
+			return await requestLinearIssueTrashed(this.request, tokenWithInfo.accessToken, id);
+		} catch (e) {
+			return this.handleProviderError<boolean>(tokenWithInfo, e);
 		}
 	}
 

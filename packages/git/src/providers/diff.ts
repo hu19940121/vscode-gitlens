@@ -9,7 +9,7 @@ import type {
 } from '../models/diff.js';
 import type { GitFile } from '../models/file.js';
 import type { GitRevisionRange, GitRevisionRangeNotation } from '../models/revision.js';
-import type { GitErrorHandling } from '../run.types.js';
+import type { GitCommandPriority, GitErrorHandling } from '../run.types.js';
 import type { DisposableTemporaryGitIndex } from './staging.js';
 import type { DiffRange, RevisionUri } from './types.js';
 
@@ -33,9 +33,31 @@ export interface GitDiffSubProvider {
 		repoPath: string,
 		to?: string,
 		from?: string,
-		options?: { uris?: (string | Uri)[]; includeUntracked?: boolean; errors?: GitErrorHandling },
+		options?: {
+			uris?: (string | Uri)[];
+			includeUntracked?: boolean;
+			errors?: GitErrorHandling;
+			/** As on `getDiffStatus` */
+			lazyFetch?: boolean;
+		},
 		cancellation?: AbortSignal,
 	): Promise<GitDiffShortStat | undefined>;
+	/**
+	 * Each commit's `--shortstat` against its first parent (a root commit against the empty tree), as
+	 * `getChangedFilesCount(repoPath, sha)` reads it, for many commits in one git process, keyed by each commit's full
+	 * sha whatever form `shas` named it in. A commit with no changes maps to zeros, an empty `shas` resolves an empty map
+	 * without running git, and an unknown sha rejects.
+	 */
+	getChangedFilesCountByCommit?(
+		repoPath: string,
+		shas: readonly string[],
+		options?: {
+			priority?: GitCommandPriority;
+			/** As on `getDiffStatus` */
+			lazyFetch?: boolean;
+		},
+		cancellation?: AbortSignal,
+	): Promise<Map<string, GitDiffShortStat>>;
 	getDiff?(
 		repoPath: string,
 		to: string,
@@ -60,6 +82,12 @@ export interface GitDiffSubProvider {
 			 * delete and an add
 			 */
 			paths?: string[];
+			/**
+			 * Reads a submodule whose only change is untracked files as a `Subproject commit … -dirty` hunk, as
+			 * `git status` counts it as modified; a `diff.ignoreSubmodules` the user set decides instead. Applies
+			 * only when the diff reads the working tree. Off by default, matching `git diff`
+			 */
+			untrackedInSubmodules?: boolean;
 			/**
 			 * `'throw'` rejects with the failure (a `GitError` carrying git's `stderr` when git ran) rather than
 			 * resolving `undefined`, which is the default for every failure
@@ -88,6 +116,8 @@ export interface GitDiffSubProvider {
 			uris?: (string | Uri)[];
 			/** As on `getDiff` */
 			paths?: string[];
+			/** As on `getDiff` */
+			untrackedInSubmodules?: boolean;
 			errors?: GitErrorHandling;
 		},
 		cancellation?: AbortSignal,
@@ -110,7 +140,18 @@ export interface GitDiffSubProvider {
 			paths?: string[];
 			renameLimit?: number;
 			similarityThreshold?: number;
+			/**
+			 * Counts a submodule whose only change is untracked files as modified, as `git status` does; a
+			 * `diff.ignoreSubmodules` the user set decides instead. Off by default, matching `git diff`
+			 */
+			untrackedInSubmodules?: boolean;
 			errors?: GitErrorHandling;
+			/**
+			 * Pass `false` to keep git from downloading missing objects in a partial clone; a read that needs one then
+			 * fails as it would offline (git 2.45+; older git downloads regardless); pass `errors: 'throw'` to tell that
+			 * failure from no changes
+			 */
+			lazyFetch?: boolean;
 		},
 	): Promise<GitFile[] | undefined>;
 	getDiffTool?(repoPath?: string): Promise<string | undefined>;

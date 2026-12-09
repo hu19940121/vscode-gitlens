@@ -531,6 +531,161 @@ test('a restored scroll state keeps its row at the same offset after rows are pr
 	assert.deepEqual(errors, []);
 });
 
+test('rows prepended above a scrolled graph hold it in place without starting a scroll, and the HEAD pill keeps pointing at HEAD', async () => {
+	await load();
+	const actual = await page.evaluate(async () => {
+		const rows = chain('r', 300);
+		const graph = await mountGraph(rows);
+		graph.currentBranch = { sha: 'r250', name: 'main', detached: false };
+		const scroller = graph.querySelector('lit-virtualizer');
+		const rowHeight = graph.querySelector('.gl-graph__row').getBoundingClientRect().height;
+		const state = () => ({
+			top: graph.getScrollState().sha,
+			head: graph.querySelector('.gl-graph__waypoint--head code-icon')?.getAttribute('icon'),
+		});
+		scroller.scrollTop = 100 * rowHeight;
+		await settle(graph);
+		await pause(200);
+		const scrolling = [];
+		new MutationObserver(() => scrolling.push(scroller.classList.contains('is-scrolling'))).observe(scroller, {
+			attributeFilter: ['class'],
+		});
+		const before = state();
+
+		graph.rows = [...chain('n', 10, 'r0'), ...rows];
+		await settle(graph);
+		const held = { ...state(), scrolling: scrolling.includes(true) };
+
+		scroller.scrollTop = 270 * rowHeight;
+		await settle(graph);
+		return { before, held, past: { ...state(), scrolling: scrolling.includes(true) } };
+	});
+	assert.deepEqual(actual, {
+		before: { top: 'r100', head: 'arrow-down' },
+		held: { top: 'r100', head: 'arrow-down', scrolling: false },
+		past: { top: 'r260', head: 'arrow-up', scrolling: true },
+	});
+	assert.deepEqual(errors, []);
+});
+
+test('assigning ref filters with the same content as the current ones keeps the current objects, and different content takes effect', async () => {
+	await load();
+	const actual = await page.evaluate(async () => {
+		const rows = [
+			{ ...row('a', ['a2']), heads: [{ id: 'fa', name: 'feature-a', isCurrentHead: false }] },
+			row('a2', []),
+			{ ...row('b', ['b2']), heads: [{ id: 'fb', name: 'feature-b', isCurrentHead: false }] },
+			row('b2', []),
+		];
+		const graph = await mountGraph(rows, { refs: true });
+		const visible = () => [...graph.querySelectorAll('.gl-graph__row')].map(r => r.dataset.sha);
+		const include = () => ({ fa: { id: 'fa', name: 'feature-a', type: 'head', except: ['x', 'y'] } });
+		const exclude = () => ({ fb: { id: 'fb', name: 'feature-b', type: 'head' } });
+
+		graph.includeOnlyRefs = include();
+		graph.excludeRefs = exclude();
+		await settle(graph);
+		const firstInclude = graph.includeOnlyRefs;
+		const firstExclude = graph.excludeRefs;
+		const before = visible();
+
+		graph.includeOnlyRefs = include();
+		graph.excludeRefs = exclude();
+		await settle(graph);
+		const kept = {
+			include: graph.includeOnlyRefs === firstInclude,
+			exclude: graph.excludeRefs === firstExclude,
+			rows: visible(),
+		};
+
+		graph.includeOnlyRefs = { fb: { id: 'fb', name: 'feature-b', type: 'head' } };
+		graph.excludeRefs = {};
+		await settle(graph);
+		const changed = {
+			include: graph.includeOnlyRefs !== firstInclude,
+			exclude: graph.excludeRefs !== firstExclude,
+			rows: visible(),
+		};
+
+		graph.includeOnlyRefs = { 'gk.empty-set-marker': null };
+		const firstMarker = graph.includeOnlyRefs;
+		graph.includeOnlyRefs = { 'gk.empty-set-marker': 'none' };
+		graph.includeOnlyRefs = { 'gk.empty-set-marker': 'none' };
+		await settle(graph);
+		return { before, kept, changed, markerKept: graph.includeOnlyRefs === firstMarker };
+	});
+	assert.deepEqual(actual, {
+		before: ['a', 'a2'],
+		kept: { include: true, exclude: true, rows: ['a', 'a2'] },
+		changed: { include: true, exclude: true, rows: ['b', 'b2'] },
+		markerKept: true,
+	});
+	assert.deepEqual(errors, []);
+});
+
+test('a scroll merged with a hold from rows landing above does not count the hold as a teleport', async () => {
+	await load();
+	const actual = await page.evaluate(async () => {
+		const rows = chain('r', 1000);
+		const graph = await mountGraph(rows);
+		const scroller = graph.querySelector('lit-virtualizer');
+		const rowHeight = graph.querySelector('.gl-graph__row').getBoundingClientRect().height;
+		scroller.scrollTop = 500 * rowHeight;
+		await settle(graph);
+		await pause(400);
+
+		const skeletons = [];
+		let all = rows;
+		for (let i = 0; i < 2; i++) {
+			all = [...chain('n' + i + '_', 200, 'r0'), ...all];
+			graph.rows = all;
+			await graph.updateComplete;
+			scroller.scrollTop += rowHeight;
+			await new Promise(resolve => scroller.addEventListener('scroll', resolve, { once: true }));
+			skeletons.push(graph.skeletonScroll);
+		}
+		await settle(graph);
+		return skeletons;
+	});
+	assert.deepEqual(actual, [false, false]);
+	assert.deepEqual(errors, []);
+});
+
+test('a scroll in the same frame as a lane fold below the top row still counts as a scroll', async () => {
+	await load();
+	const actual = await page.evaluate(async () => {
+		const rows = [
+			...chain('c', 100, 'm'),
+			row('m', ['a1', 's1']),
+			row('s1', ['s2']),
+			row('a1', ['a2']),
+			row('s2', ['a2']),
+			row('a2', []),
+		];
+		const graph = await mountGraph(rows, { lanes: true });
+		const scroller = graph.querySelector('lit-virtualizer');
+		const rowHeight = graph.querySelector('.gl-graph__row').getBoundingClientRect().height;
+		scroller.scrollTop = 90 * rowHeight;
+		await settle(graph);
+		await pause(200);
+		const scrolling = [];
+		new MutationObserver(() => scrolling.push(scroller.classList.contains('is-scrolling'))).observe(scroller, {
+			attributeFilter: ['class'],
+		});
+
+		scroller.scrollTop = 92 * rowHeight;
+		graph.querySelector('[data-lane-toggle-tip="s1"]').click();
+		await settle(graph);
+		return {
+			top: graph.getScrollState().sha,
+			folded: graph.querySelector('.gl-graph__row[data-sha="s2"]') == null,
+			scrolling: scrolling.includes(true),
+		};
+	});
+	assert.deepEqual(actual, { top: 'c92', folded: true, scrolling: true });
+	assert.deepEqual(errors, []);
+});
+
 test('a reveal still waiting for its row wins over a scroll restore', async () => {
 	await load();
 	await page.emulateMedia({ reducedMotion: 'reduce' });
@@ -1171,6 +1326,55 @@ test('an associated item answered after the pill is drawn adds its chip, and cle
 	assert.deepEqual(errors, []);
 });
 
+test('an open upstream tooltip takes new ahead/behind counts in place, and stays put when they do not change', async () => {
+	await load();
+	await mountRefGraph({ upstream: { name: 'origin/feature', owner: 'origin', ahead: 1, behind: 2 } });
+	await page.hover('.gl-graph__row[data-sha="a"] .gl-graph__ref-pill > .gl-graph__ref-pill-upstream');
+	const actual = await page.evaluate(async () => {
+		const popover = graph.querySelector('gl-popover.gl-graph__tooltip');
+		const segment = pill().querySelector(':scope > .gl-graph__ref-pill-upstream');
+		let closes = 0;
+		new MutationObserver(() => {
+			if (!popover.open) closes++;
+		}).observe(popover, { attributes: true, attributeFilter: ['open'] });
+		const read = async () => {
+			await settle(graph);
+			return {
+				open: popover.open,
+				text: popover.querySelector('.gl-graph__tooltip-content').textContent.replace(/\s+/g, ' ').trim(),
+			};
+		};
+		await pause(400);
+		const before = await read();
+		const upstream = behind => ({
+			'feature-id': { upstream: { name: 'origin/feature', owner: 'origin', ahead: 1, behind: behind } },
+		});
+		graph.refsMetadata = upstream(3);
+		const fetched = await read();
+		const content = popover.querySelector('.gl-graph__tooltip-content').firstElementChild;
+		graph.refsMetadata = upstream(3);
+		const unchanged = await read();
+		return {
+			before,
+			fetched,
+			unchanged,
+			sameContent: popover.querySelector('.gl-graph__tooltip-content').firstElementChild === content,
+			sameSegment: pill().querySelector(':scope > .gl-graph__ref-pill-upstream') === segment,
+			closes,
+		};
+	});
+	assert.equal(actual.before.open, true);
+	assert.match(actual.before.text, /2 behind/);
+	assert.equal(actual.fetched.open, true);
+	assert.match(actual.fetched.text, /3 behind/);
+	assert.doesNotMatch(actual.fetched.text, /2 behind/);
+	assert.deepEqual(actual.unchanged, actual.fetched);
+	assert.equal(actual.sameContent, true);
+	assert.equal(actual.sameSegment, true);
+	assert.equal(actual.closes, 0);
+	assert.deepEqual(errors, []);
+});
+
 test('an overview bar icon is drawn hidden before the label without moving the dirty dot or unpushed arrow', async () => {
 	await load();
 	const actual = await page.evaluate(async icon => {
@@ -1579,5 +1783,29 @@ test('a leading author adornment sits before the avatar and name, keeps a slot t
 
 	assert.ok(list.a.icon.right <= list.a.name);
 	assert.ok(near(list.a.name - list.a.sha, list.b.name - list.b.sha));
+	assert.deepEqual(errors, []);
+});
+
+test('resizing the graph across the list threshold raises no ResizeObserver loop error', async () => {
+	await load();
+	const actual = await page.evaluate(async () => {
+		const loops = [];
+		document.body.style.margin = '0';
+		const graph = await mountGraph(chain('c', 3000), { lanes: true, refs: true });
+		graph.style.height = '600px';
+		graph.querySelector('lit-virtualizer').scrollTop = 2000;
+		await settle(graph);
+		window.addEventListener('error', e => {
+			if (e.message.includes('ResizeObserver loop')) loops.push(e.message);
+		});
+		const heights = [];
+		for (const width of [800, 400, 800, 400, 800, 400]) {
+			graph.style.width = `${width}px`;
+			await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+			heights.push(graph.querySelector('.gl-graph__row').getBoundingClientRect().height);
+		}
+		return { heights, loops };
+	});
+	assert.deepEqual(actual, { heights: [24, 44, 24, 44, 24, 44], loops: [] });
 	assert.deepEqual(errors, []);
 });

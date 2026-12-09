@@ -9,11 +9,11 @@ import type { FileSystemProvider } from '@gitlens/git/context.js';
 import { FileType } from '@gitlens/git/context.js';
 import type { GitService } from '@gitlens/git/service.js';
 import type { WatcherRepoChangeEvent } from '@gitlens/git/watching/changeEvent.js';
-import type { FileWatchEvent, FileWatchingProvider } from '@gitlens/git/watching/provider.js';
+import type { FileWatcherReliability, FileWatchEvent, FileWatchingProvider } from '@gitlens/git/watching/provider.js';
 import { createDisposable } from '@gitlens/utils/disposable.js';
 import { first } from '@gitlens/utils/iterable.js';
 import { normalizePath } from '@gitlens/utils/path.js';
-import { fileUri, toFsPath } from '@gitlens/utils/uri.js';
+import { fileUri, getRepositoryKey, toFsPath } from '@gitlens/utils/uri.js';
 import { CliGitProvider } from '../cliGitProvider.js';
 import { StatWorkerPool } from '../exec/statWorkers.js';
 import { createCliGitService } from '../service.js';
@@ -23,14 +23,22 @@ suite('createCliGitService — watch bridging', () => {
 
 	let cache: Cache;
 	let service: GitService;
-	let watchers: { basePath: string; fire: (event: FileWatchEvent) => void }[];
+	let watchers: {
+		basePath: string;
+		fire: (event: FileWatchEvent) => void;
+		report: (state: FileWatcherReliability) => void;
+	}[];
 
 	setup(() => {
 		cache = new Cache();
 		watchers = [];
 		const watchingProvider: FileWatchingProvider = {
-			createWatcher: function (basePath, _pattern, onEvent) {
-				watchers.push({ basePath: basePath, fire: onEvent });
+			createWatcher: function (basePath, _pattern, onEvent, options) {
+				watchers.push({
+					basePath: basePath,
+					fire: onEvent,
+					report: state => options?.onDidChangeReliability?.(state),
+				});
 				return createDisposable(() => {});
 			},
 		};
@@ -39,6 +47,7 @@ suite('createCliGitService — watch bridging', () => {
 			locator: async () => ({ path: '/nonexistent/git-binary', version: '2.40.0' }),
 			cache: cache,
 			watchingProvider: watchingProvider,
+			watchPolling: { stat: () => Promise.resolve(undefined) },
 		});
 	});
 
@@ -156,6 +165,52 @@ suite('createCliGitService — watch bridging', () => {
 
 		registration.dispose();
 		second.dispose();
+	});
+
+	test('lets a status be reused only while the checkout is watched, and advances the status clock as it becomes watched', () => {
+		const key = getRepositoryKey(repoPath);
+		assert.strictEqual(cache.canReuseStatus(key), false);
+
+		const handle = service.watchService!.watch(repoPath, { uri: fileUri(`${repoPath}/.git`) });
+		assert.ok(handle != null);
+		let generation = cache.getStatusGeneration(key);
+		const sub = handle.session.subscribe();
+		assert.ok(cache.getStatusGeneration(key) > generation, 'the git dir became watched');
+		assert.strictEqual(cache.canReuseStatus(key), false, 'the working tree is not watched yet');
+
+		generation = cache.getStatusGeneration(key);
+		const wtSub = handle.session.subscribeToWorkingTree();
+		assert.ok(cache.getStatusGeneration(key) > generation, 'the working tree became watched');
+		assert.strictEqual(cache.canReuseStatus(key), true);
+
+		wtSub.dispose();
+		assert.strictEqual(cache.canReuseStatus(key), false);
+
+		sub.dispose();
+		handle.dispose();
+	});
+
+	test('lets no status be reused while the .git directory is polled, and advances the status clock as it is watched natively again', () => {
+		const key = getRepositoryKey(repoPath);
+		const handle = service.watchService!.watch(repoPath, { uri: fileUri(`${repoPath}/.git`) });
+		assert.ok(handle != null);
+		const sub = handle.session.subscribe();
+		const wtSub = handle.session.subscribeToWorkingTree();
+		assert.strictEqual(cache.canReuseStatus(key), true);
+
+		const gitDirWatcher = watchers.find(w => w.basePath === fileUri(`${repoPath}/.git`).fsPath);
+		assert.ok(gitDirWatcher != null);
+		gitDirWatcher.report('unwatchable');
+		assert.strictEqual(cache.canReuseStatus(key), false);
+
+		const generation = cache.getStatusGeneration(key);
+		gitDirWatcher.report('reliable');
+		assert.strictEqual(cache.canReuseStatus(key), true);
+		assert.ok(cache.getStatusGeneration(key) > generation, 'the git dir is watched natively again');
+
+		wtSub.dispose();
+		sub.dispose();
+		handle.dispose();
 	});
 });
 

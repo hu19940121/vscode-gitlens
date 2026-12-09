@@ -29,6 +29,18 @@ import type {
 	SupportedCloudIntegrationIds,
 } from './constants.js';
 import type {
+	AsanaTaskCreateOptions,
+	AsanaTaskCreateOptionsResult,
+	AsanaTaskDeleteOptions,
+	AsanaTaskDeleteResult,
+	AsanaTaskWriteAccountResult,
+	AsanaTaskWriteOptions,
+	AsanaTaskWriteOptionsResult,
+	AsanaTaskWriteResult,
+	AsanaTaskWriteScope,
+	AsanaTaskWriteTargetOptions,
+} from './models/asanaTaskWrites.js';
+import type {
 	AzurePullRequestCreateCapabilityOptions,
 	AzurePullRequestCreateCapabilityResult,
 	AzurePullRequestWriteOptions,
@@ -100,12 +112,32 @@ import type {
 	IssueTrackerWriteTargetResult,
 } from './models/issueTrackerWrites.js';
 import type {
+	LinearIssueCreateOptions,
+	LinearIssueCreateOptionsResult,
+	LinearIssueDeleteOptions,
+	LinearIssueDeleteResult,
+	LinearIssueWriteOptions,
+	LinearIssueWriteOptionsResult,
+	LinearIssueWriteResult,
+	LinearIssueWriteTargetOptions,
+} from './models/linearIssueWrites.js';
+import type {
 	GitHostIntegration,
 	IntegrationById,
 	IntegrationResult,
 	IssuesIntegration,
 	SearchMyPullRequestsOptions,
 } from './models/publicIntegration.js';
+import type {
+	TrelloCardCreateOptions,
+	TrelloCardCreateOptionsResult,
+	TrelloCardDeleteOptions,
+	TrelloCardDeleteResult,
+	TrelloCardWriteOptions,
+	TrelloCardWriteOptionsResult,
+	TrelloCardWriteResult,
+	TrelloCardWriteTargetOptions,
+} from './models/trelloCardWrites.js';
 import type {
 	WorkItemAddress,
 	WorkItemCreateOptions,
@@ -1381,12 +1413,27 @@ export interface IntegrationManager {
 	resolveGitLabMergeRequestWriteTarget(
 		options: GitLabMergeRequestWriteTargetOptions,
 	): Promise<GitLabMergeRequestWriteTargetResult>;
-	/**
-	 * Creates, edits, closes, reopens or merges a GitLab.com merge request. A merge lands directly or joins the
-	 * project's merge train, as `expectedExecution` pins; `applied: 'maybe'` is never retried by Core.
-	 */
+	/** KEEP: `expectedExecution: 'train'` is GitLab.com-only. Reconcile `applied: 'maybe'` before another write. */
 	writeGitLabMergeRequest(options: GitLabMergeRequestWriteOptions): Promise<GitLabMergeRequestWriteResult>;
 	deleteGitLabMergeRequest(options: GitLabMergeRequestDeleteOptions): Promise<GitLabMergeRequestWriteResult>;
+
+	getLinearIssueCreateOptions(options: LinearIssueCreateOptions): Promise<LinearIssueCreateOptionsResult>;
+	getLinearIssueWriteOptions(options: LinearIssueWriteTargetOptions): Promise<LinearIssueWriteOptionsResult>;
+	resolveLinearIssueWriteTarget(options: LinearIssueWriteTargetOptions): Promise<LinearIssueWriteResult>;
+	writeLinearIssue(options: LinearIssueWriteOptions): Promise<LinearIssueWriteResult>;
+	deleteLinearIssue(options: LinearIssueDeleteOptions): Promise<LinearIssueDeleteResult>;
+
+	getAsanaTaskWriteAccount(options: AsanaTaskWriteScope): Promise<AsanaTaskWriteAccountResult>;
+	getAsanaTaskCreateOptions(options: AsanaTaskCreateOptions): Promise<AsanaTaskCreateOptionsResult>;
+	resolveAsanaTaskWriteTarget(options: AsanaTaskWriteTargetOptions): Promise<AsanaTaskWriteOptionsResult>;
+	writeAsanaTask(options: AsanaTaskWriteOptions): Promise<AsanaTaskWriteResult>;
+	deleteAsanaTask(options: AsanaTaskDeleteOptions): Promise<AsanaTaskDeleteResult>;
+
+	getTrelloCardCreateOptions(options: TrelloCardCreateOptions): Promise<TrelloCardCreateOptionsResult>;
+	getTrelloCardWriteOptions(options: TrelloCardWriteTargetOptions): Promise<TrelloCardWriteOptionsResult>;
+	resolveTrelloCardWriteTarget(options: TrelloCardWriteTargetOptions): Promise<TrelloCardWriteOptionsResult>;
+	writeTrelloCard(options: TrelloCardWriteOptions): Promise<TrelloCardWriteResult>;
+	deleteTrelloCard(options: TrelloCardDeleteOptions): Promise<TrelloCardDeleteResult>;
 
 	getIssueTrackerCreateOptions(options: IssueTrackerCreateOptions): Promise<IssueTrackerCreateOptionsResult>;
 	getIssueTrackerIssueWriteOptions(

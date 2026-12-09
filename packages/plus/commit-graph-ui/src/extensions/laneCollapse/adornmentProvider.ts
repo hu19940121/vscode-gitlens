@@ -8,6 +8,7 @@ import { cspStyleMap } from '@gitlens/components/cspStyleMap.directive.js';
 import { getShiftKeySymbol } from '@gitlens/utils/platform.js';
 import type { CommitGraphSourceRow } from '../../contracts/rows.js';
 import '@gitlens/components/components/codeIcon.js';
+import { describeLaneFold, formatLaneFoldAriaLabel, formatLaneFoldTooltip } from './adornmentMessages.js';
 
 export interface LaneCollapseChipContext {
 	segment: LaneSegment;
@@ -129,57 +130,29 @@ export function createLaneCollapseAdornmentProvider(
 				return null;
 			}
 
-			const hidden = ctx.hiddenCount;
-			if (ctx.isCollapsed) {
-				return ctx.branchHint != null
-					? l10n.t('lane collapsed: {0} commits hidden in {1}', hidden, ctx.branchHint)
-					: l10n.t('lane collapsed: {0} commits hidden', hidden);
-			}
-
-			return ctx.branchHint != null
-				? l10n.t('lane expanded: {0} commits from {1} can be folded', hidden, ctx.branchHint)
-				: l10n.t('lane expanded: {0} commits can be folded', hidden);
+			return describeLaneFold(ctx);
 		},
 	};
 }
 
 function renderLaneFoldChevron(ctx: LaneCollapseChipContext): TemplateResult {
-	const hidden = ctx.hiddenCount;
 	const color = colorForColumn(ctx.column);
 	const tipSha = ctx.segment.tipSha;
 
-	// IDE code-folding gutter style: a single compact chevron in either state (right = collapsed,
-	// down = expanded). The hidden-count + branch name go in the tooltip, not a visible chip — the
-	// fold strip is only wide enough for the chevron.
-	const base = ctx.isCollapsed
-		? ctx.branchHint != null
-			? l10n.t('Click to expand {0} hidden commits from {1}', hidden, ctx.branchHint)
-			: l10n.t('Click to expand {0} hidden commits', hidden)
-		: ctx.branchHint != null
-			? l10n.t('Click to fold {0} commits in {1}', hidden, ctx.branchHint)
-			: l10n.t('Click to fold {0} commits in this lane', hidden);
-	// Shift-click applies this lane's pending direction to EVERY lane. Surfaced in the tooltip because the
-	// fold strip has no room for a second control, so the modifier is otherwise undiscoverable.
-	const label = l10n.t(
-		'{0}\n[{1}] {2}',
-		base,
-		getShiftKeySymbol(),
-		ctx.isCollapsed ? l10n.t('Expand all lanes') : l10n.t('Fold all lanes'),
-	);
-	const ariaLabel = ctx.isCollapsed
-		? ctx.branchHint != null
-			? l10n.t('Expand collapsed lane {0} ({1} commits hidden)', ctx.branchHint, hidden)
-			: l10n.t('Expand collapsed lane ({0} commits hidden)', hidden)
-		: ctx.branchHint != null
-			? l10n.t('Fold lane {0} ({1} commits)', ctx.branchHint, hidden)
-			: l10n.t('Fold lane ({0} commits)', hidden);
+	const base = formatLaneFoldTooltip(ctx);
+	const detail = ctx.isCollapsed
+		? l10n.t('{keys} + Click to expand all lanes')
+		: l10n.t('{keys} + Click to fold all lanes');
+	const ariaLabel = formatLaneFoldAriaLabel(ctx);
 
 	return html`<button
 		type="button"
 		class=${ctx.isCollapsed ? 'lane-fold-chevron is-collapsed' : 'lane-fold-chevron'}
 		tabindex="-1"
 		data-lane-toggle-tip=${tipSha}
-		data-tooltip=${label}
+		data-tooltip=${base}
+		data-tooltip-detail=${detail}
+		data-tooltip-keys=${getShiftKeySymbol()}
 		aria-label=${ariaLabel}
 		aria-expanded=${ctx.isCollapsed ? 'false' : 'true'}
 		style=${cspStyleMap({ color: color })}

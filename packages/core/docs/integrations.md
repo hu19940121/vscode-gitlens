@@ -325,7 +325,8 @@ The hosts with a cheap check select only the change state:
   leaves out a key it can't answer (deleted, not visible, malformed or moved), so such a key falls through to its own
   full read, whose 404 is what proves an absence.
 - **Linear** (the tracker form of `getIssuesBatch`): one query per team per 50 issues, archived ones included, where
-  the full read sends one request per issue. The query matches the team's current key, while the full read may also
+  the full read checks each issue by ID. An archived issue gets one additional check for its trash status.
+  Trash is a proven absence in either read. The query matches the team's current key, while the full read may also
   resolve an identifier the issue no longer carries (its team was renamed, or it moved), so an issue the query leaves
   out, or an identifier that isn't a team key and a number, falls through to its own full read, which decides whether
   it is absent. The check also reads each issue's GitHub sync links (`syncedWith`) with their coordinates, so a link
@@ -1019,9 +1020,12 @@ as other operations. Failures with `mutationDispatched: false` stopped before se
 the write. An `applied: 'maybe'` failure requires reconciliation before another attempt.
 A `not-found` response can also mean GitLab hid a resource from the selected account.
 
-### GitLab.com merge request writes
+### GitLab merge request writes
 
-Use the same scope as GitLab.com issue writes. `project` and `projectId` always name the
+Use the same scope as GitLab issue writes. Self-Managed calls require
+`GitSelfManagedHostIntegrationId.CloudGitLabSelfHosted` and the selected connection's canonical
+`baseUrl`, including its installation path. The result identifies the provider, base URL,
+connection, authenticated account and canonical target project. `project` and `projectId` always name the
 target project. A merge request is addressed by the target project, its project-local `iid`
 and its global `id`, all decimal strings. Writes may also pass `expectedProjectPath`, and
 a moved or renamed project then reports `conflict`.
@@ -1049,14 +1053,13 @@ reports `conflict`, and Core does not send it again. A response without `lock_ve
 edited without that fence.
 
 A delete may pass `expectedState`, and a merge request in another state reports `conflict`.
-Core deletes conditionally on the `updated_at` it read. Anything GitLab records on the
-merge request after that read, such as a reopen, an edit or a comment, reports `conflict`
-and deletes nothing. GitLab reports `updated_at` to the millisecond, so the fence cannot
-tell apart an update recorded in the same millisecond as the one Core read; past that,
-GitLab's own check at delete time is the last one. Core does not delete a merge request
-whose `updated_at` it could not read as a timestamp with at least millisecond precision.
+Core sends a conditional delete based on the `updated_at` it read. GitLab responds with
+`conflict` when its conditional check sees a newer update, such as a reopen, edit or comment.
+The fence cannot distinguish updates within the millisecond GitLab reported, and GitLab's
+check is separate from the deletion. Core requires an `updated_at` timestamp with at
+least millisecond precision.
 
-A merge pins everything the caller approved: `expectedExecution`, `expectedMergeMethod`,
+A merge revalidates the caller's `expectedExecution`, `expectedMergeMethod`,
 `expectedRemovesSourceBranch`, `expectedSourceProjectId`, both branch names,
 `expectedSourceSha`, `expectedTargetSha` and `squash`. The project owns the merge method,
 and Core never chooses another. GitLab compares the source commit atomically. Core reads
@@ -1064,15 +1067,32 @@ the target branch and its tip immediately before dispatch, and GitLab offers no 
 guard for them. The capability's `squash` says what the merge may pass: `required` takes
 `squash: true`, `unavailable` takes `false`, and `optional` takes either. A merge request
 already set to squash is `required`, because GitLab's merge endpoints cannot turn squashing
-off. A drifted source or target reports `source-changed` or `target-changed`, and any other
-drift reports `conflict`. `removesSourceBranch` is what the merge asks for: GitLab may keep
+off. A source or target change detected before dispatch reports `source-changed` or
+`target-changed`. A changed merge method or option reports `conflict`.
+`removesSourceBranch` is what the merge asks for: GitLab may keep
 a protected source branch, or one the merging user cannot delete.
 
 Core reports `merged` only when GitLab's receipt still names the approved source project,
 both branches and the source commit. A merge it cannot tie to them, including one it
 observes after GitLab answered `422`, is `applied: 'maybe'`.
 
-`execution: 'merge'` merges directly and returns `status: 'merged'`. On a project with
+`execution: 'merge'` merges directly and returns `status: 'merged'`. Self-Managed direct
+merges check the live branch tips, then reread the canonical merge request and project
+policy before dispatch. The final permission read must still agree with the merge
+request's source project, branches and head. Core passes the approved source-branch
+removal setting explicitly.
+GitLab checks the source SHA atomically. The target branch, target SHA and project
+policy can still change after these reads because GitLab's merge API does not accept
+them as preconditions. A receipt with an inconsistent squash result, or a `422` with
+an open MR when GitLab could already have persisted the requested squash setting,
+is reported as `applied: 'maybe'`.
+On installations whose schema lacks `squashReadOnly`, the target's REST squash setting
+and the merge request's effective squash state determine the capability. If GitLab omits
+the squash policy, merge is unavailable while other operations remain available according
+to their permissions. Self-Managed deletion requires the project owner access level and
+a timestamp usable by the conditional REST delete endpoint.
+
+On a GitLab.com project with
 merge trains, `execution` is `'train'`: Core adds the merge request to the train without
 auto-merge and returns `status: 'queued'` while the merge request stays open. Core never
 merges around a train, never schedules auto-merge, and never falls back from one execution
@@ -1082,6 +1102,8 @@ that moved and for auto-merge enabled meanwhile, so a refused enqueue reports `c
 Core reports `queued` only when the train entry GitLab answers with, or the merge request's
 own train status when that page does not hold it, names this open merge request on the
 approved target branch. Anything else is `applied: 'maybe'`, and Core does not enqueue again.
+On Self-Managed, a project that requires a train reports `unsupported` with the
+`merge-train` blocker.
 
 An unavailable or refused merge reports `policy-blocked` with a `blocker` (`conflicts`,
 `pipeline`, `approvals`, `discussions`, `draft`, `rebase`, `status-checks`, `checking`,
@@ -1168,6 +1190,113 @@ and `messages` from Jira. A scope mismatch returns `insufficient-scope` without 
 credential. `mutationDispatched: false` means Core stopped before sending the write. Treat
 `applied: 'maybe'` as uncertain and reconcile the issue state before retrying. A successful delete
 requires Jira's `204` acknowledgement. Jira can also return `404` when visibility changes. [Jira Cloud REST v2 issue operations](https://developer.atlassian.com/cloud/jira/platform/rest/v2/api-group-issues/)
+
+### Linear issue writes
+
+Import the Linear methods and types from `@gitkraken/core-gitlens/plus/integrations/index.js`. Every
+request identifies the `connectionId` and the expected Linear `organizationId`. Use the live workspace
+ID from Linear discovery. Success results include the viewer's `accountId` and the workspace's
+`id`, `urlKey`, `url` and `name`. Pass `expectedAccountId` to verify a previously observed viewer
+and `expectedOrganizationUrlKey` to verify the workspace slug case-insensitively.
+
+| Method                                         | Input beyond the workspace and connection                                               | Success                                                                                                            |
+| ---------------------------------------------- | --------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| `getLinearIssueCreateOptions`                  | Team UUID (`teamId`) or exact canonical `teamKey`                                       | Team ID, key and name, plus its live workflow states.                                                              |
+| `getLinearIssueWriteOptions`                   | Issue identifier or UUID (`issue`), optional `teamId` and `expectedIssueId`             | Canonical issue, valid workflow states and explicit unknown edit/delete permissions.                               |
+| `resolveLinearIssueWriteTarget`                | Same as `getLinearIssueWriteOptions`                                                    | Fresh canonical issue and account identity for confirmation or revalidation.                                       |
+| `writeLinearIssue` with `action: 'create'`     | `teamId`, nonblank `title`, optional Markdown `description` and `stateId`               | Created issue receipt.                                                                                             |
+| `writeLinearIssue` with `action: 'edit'`       | `teamId`, `issue`, `expectedIssueId`, at least one of `title` or `description`          | Updated issue receipt.                                                                                             |
+| `writeLinearIssue` with `action: 'transition'` | `teamId`, `issue`, `expectedIssueId`, `stateId`                                         | Updated issue receipt.                                                                                             |
+| `deleteLinearIssue`                            | `teamId`, `issue`, `expectedIssueId`, `expectedAccountId`, `expectedOrganizationUrlKey` | Pre-delete issue receipt and `deletion.trashed: true`, with `deletion.archivedAt` when Linear returns a timestamp. |
+
+The team lookup works independently of the first page of the general team listing. Workflow
+discovery fails if the state list cannot be read in full. State entries contain `id`, `name`, Linear's
+`type` and the normalized `category`. Creation and transitions accept live state UUIDs belonging to
+the selected team. Reserved duplicate states require an issue relation and are excluded from these
+options. An omitted initial state lets Linear choose its default. On edit, an omitted description
+retains the current value and an empty string clears it.
+
+An issue receipt contains the canonical UUID, identifier, URL, title, update timestamp, team and
+current state. Issue discovery and target resolution return the issue's live team. Supply `teamId`
+to require a matching team on these reads. Edit, transition and delete require both the team and the
+expected issue UUID and dispatch by canonical UUID. Issue identifiers must match the issue's current
+identifier case-insensitively. A moved or renamed identifier returns `conflict`; use the UUID in
+`issue` to address the issue by its stable ID. A supplied workspace slug or team mismatch also returns
+`conflict`. A viewer mismatch returns `forbidden`. Linear evaluates access on each
+mutation. GitKraken's OAuth configuration requests `read`, `write`, `issues:create` and
+`comments:create`; issue creation, including an initial state, and issue updates use the write grant.
+An explicit OAuth scope refusal returns `insufficient-scope`; account or policy denials return
+`forbidden`.
+
+Deletion moves the issue and accessible unarchived sub-issues to the trash. Linear retains them for
+30 days. Archiving retains issues outside the active list, and immediate permanent deletion requires
+workspace entity-management permission. An issue in the trash returns `not-found` during write
+option discovery, target resolution and mutation preflight, even if Linear still returns it by ID.
+Point and batch issue reads also treat trashed issues as absent. Archived issues outside the trash
+read as closed. If their trash status cannot be verified, the read fails.
+Receipts include `archivedAt` when available. Archive-only issues remain addressable and Linear
+evaluates mutation permissions. A successful create or update response can carry `trashed: true`
+if Linear reports the issue in the trash in that receipt. Resolve the issue again before asking for
+confirmation and carry the confirmed issue, team, viewer and workspace slug into
+`deleteLinearIssue`. Linear has no atomic team precondition for these mutations.
+
+Failures share `IssueTrackerWriteFailure`. `mutationDispatched: false` identifies a refusal before
+sending the mutation. If `applied: 'maybe'` is present, reconcile the outcome before another write.
+Core sends each mutation once. See [Linear's GraphQL API](https://linear.app/developers/graphql),
+[OAuth scopes](https://linear.app/developers/oauth-2-0-authentication),
+[GraphQL schema](https://studio.apollographql.com/public/Linear-API/variant/current/schema/reference/objects/Mutation)
+and [delete and archive guidance](https://linear.app/docs/delete-archive-issues).
+
+### Asana task writes
+
+Import the Asana methods and types from `@gitkraken/core-gitlens/plus/integrations/index.js`. All calls use the explicitly selected `connectionId` and its OAuth token. Reads accept an optional `expectedAccountId`. Every mutation requires the viewer GID from `getAsanaTaskWriteAccount` or a previous read. Successful calls return the authenticated `account` with its `id`, `name`, and `email`. Every Asana identifier is a GID string.
+
+| Method                                                   | Input beyond the connection and account                                                                                                         | Success                                                                                                  |
+| -------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `getAsanaTaskWriteAccount`                               | None                                                                                                                                            | The current Asana user.                                                                                  |
+| `getAsanaTaskCreateOptions`                              | Optional `workspaceId`, and optional `projectIds` within that workspace                                                                         | Workspaces with their unarchived projects, or the pinned projects with their sections.                   |
+| `resolveAsanaTaskWriteTarget`                            | `task` as a GID or an `app.asana.com` task URL, and optional `workspaceId` and `projectId`                                                      | Current task, workspace, every membership, the pinned project's membership, and individual capabilities. |
+| `writeAsanaTask` with `action: 'create'`                 | `workspaceId`, `projectId`, nonblank `name`, optional `notes`, and optional `sectionId` of that project                                         | Created task and its membership in the project.                                                          |
+| `writeAsanaTask` with `action: 'edit'`                   | `workspaceId`, `projectId`, `taskId`, optional current `sectionId`, and at least one of `name` or `notes`                                       | Updated task. An omitted value is preserved. An empty `notes` clears the notes.                          |
+| `writeAsanaTask` with `action: 'complete'` or `'reopen'` | `workspaceId`, `projectId`, `taskId`, and optional current `sectionId`                                                                          | Updated task with `completed: true` or `false`, respectively.                                            |
+| `writeAsanaTask` with `action: 'move'`                   | `workspaceId`, `projectId`, `taskId`, current `sectionId` (or `null`), and `destinationSectionId` of the same project                           | Updated task with both `sourceSection` and `destinationSection`.                                         |
+| `deleteAsanaTask`                                        | `workspaceId`, `projectId`, `taskId`, resolved `sectionId`, `completed`, `modifiedAt`, and `membershipProjectIds` values, and `confirmed: true` | Pre-delete task, workspace, project, and membership with `deletion.trashed: true`.                       |
+
+Task receipts include the GID `id`, `name`, `notes`, permalink `url`, `completed`, `modifiedAt`, `workspaceId`, every direct project membership in Asana's order with its nullable section, `inheritedProjects` with the projects a subtask belongs to only through an ancestor (absent when Asana's response omits `effective_memberships`), and the `assignee` with its `id`, nullable `name`, and nullable 60×60 `avatarUrl`. `assignee` is `null` for an unassigned task and absent when Asana's response omits it. Point reads accept task URLs in the `/0/<context>/<task>`, `/1/<workspace>/task/<task>`, and `/1/<workspace>/project/<project>/task/<task>` forms. The task GID is the identity; a URL's workspace or project must agree with explicit pins. The `/0/<context>/` segment can name a project, a tag, My Tasks, or a search, so Core ignores it and mutations rely on the explicit `projectId`. A read without a project works for a generic link and reports `project-required` for every action. [Asana task API](https://developers.asana.com/reference/tasks), [URL formats](https://forum.asana.com/t/upcoming-new-v1-asana-url-format-in-the-browser/1011489)
+
+A task can belong to several projects. Every mutation requires exactly one direct membership in the pinned project, or returns `not-in-project`. A project the task only inherits from an ancestor has no section placement and cannot be pinned for any action, including editing and completion, so pin one of the task's direct projects. Editing and completion change the task in every project. A move changes only the section of the pinned project's membership. The destination section must belong to the pinned project, because adding a task to a section of another project would add the task to that project. Core never requests a membership change, but Asana has no conditional move: if the task is removed from the pinned project between Core's final read and the move, the move adds it back, and the receipt cannot tell that apart from a plain move. [Add task to section](https://developers.asana.com/reference/addtaskforsection), [create a task](https://developers.asana.com/reference/createtask)
+
+Asana has no per-task permission read, so allowed actions are reported as `status: 'unknown'` and Asana decides on dispatch. The GitKraken Asana authorization requests `tasks:write` but not `tasks:delete`, which `DELETE /tasks/{gid}` requires. When the scopes the GitKraken backend reports for the connection omit `tasks:delete`, the delete capability is `insufficient-scope` and `deleteAsanaTask` refuses before dispatch. A 403 is reported as `insufficient-scope` only when Asana names the missing scope; otherwise it is `forbidden`. A 402 returns `payment-required` for premium-only features, and a 451 returns `legal-block`. [OAuth scopes](https://developers.asana.com/docs/oauth-scopes), [errors](https://developers.asana.com/docs/errors)
+
+For deletion, resolve the exact target before presenting it for confirmation. Call `deleteAsanaTask` only after approval and carry the resolved viewer, workspace, project, task, and current section, plus the confirmed `completed` and `modifiedAt` values and the project GIDs of every confirmed membership, both direct and in `inheritedProjects`, because a deleted subtask also disappears from the projects it inherits. Asana does not update `modified_at` when a task joins or leaves a project, so Core refuses with `conflict` when the final read shows a different set of projects, and with `unknown` when a membership in it has no readable project or the read omits `effective_memberships`. Deletion moves the task to the deleting user's trash for 30 days and removes it from every project. [Delete a task](https://developers.asana.com/reference/deletetask)
+
+Core revalidates the session, viewer, project, sections when needed, and finally the task and its membership before dispatch. Asana's write endpoints have no atomic precondition, so an external change can race the final read. A preflight refusal returns `mutationDispatched: false`. A definitive provider rejection returns a typed reason such as `forbidden`, `not-found`, `invalid-input` (with Asana's `messages`), or `rate-limit`. A lost or ambiguous mutation response returns `applied: 'maybe'`. A confirmed mutation whose session check or read-back fails returns `applied: 'yes'` with the `taskId` when known and no receipt; a read-back that does not show the requested change returns `conflict`. A success status with an empty, malformed, HTML, or other non-JSON body, or JSON whose `data` is not an object, proves nothing about Asana and returns `applied: 'maybe'`. Reconcile both outcomes using a read before attempting another write. Completion and moves reuse provider-apis' Asana client over Core's single-attempt request. The integration runtime's `http.fetch` must send `POST /tasks`, `PUT` and `DELETE /tasks/{gid}`, and `POST /sections/{gid}/addTask` in a single attempt.
+
+### Trello card writes
+
+Import the Trello methods and types from `@gitkraken/core-gitlens/plus/integrations/index.js`. All calls use the explicitly selected `connectionId` and its paired Trello app key and token. Discovery and point reads accept an optional `expectedAccountId`. Every mutation requires the Trello member ID from discovery or the read path. Successful calls return the authenticated `account` with its `id`, `username`, and `name`.
+
+| Method                                                      | Input beyond the connection and account                                                                               | Success                                                                                |
+| ----------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------- |
+| `getTrelloCardCreateOptions`                                | Optional `boardId`                                                                                                    | Open boards and lists with allowed or unknown write permissions.                       |
+| `getTrelloCardWriteOptions`, `resolveTrelloCardWriteTarget` | `cardId` as a canonical 24-character hexadecimal ID or case-sensitive short link, and optional `boardId` and `listId` | Current card, board, list, the board's open lists, and individual action capabilities. |
+| `writeTrelloCard` with `action: 'create'`                   | `boardId`, `listId`, nonblank `name`, and optional `description`                                                      | Created card and destination.                                                          |
+| `writeTrelloCard` with `action: 'edit'`                     | `boardId`, `listId`, canonical `cardId`, and at least one of `name` or `description`                                  | Updated card. An omitted description preserves its value. An empty string clears it.   |
+| `writeTrelloCard` with `action: 'move'`                     | `boardId`, `listId`, canonical `cardId`, `destinationBoardId`, and `destinationListId`                                | Updated card with both `sourceList` and `destinationList`.                             |
+| `writeTrelloCard` with `action: 'archive'` or `'restore'`   | `boardId`, `listId`, and canonical `cardId`                                                                           | Updated card with `closed: true` or `false`, respectively.                             |
+| `deleteTrelloCard`                                          | `boardId`, `listId`, canonical `cardId`, resolved `shortLink` and `closed` values, and `confirmed: true`              | Pre-delete card, board, and list with `deletion.permanent: true`.                      |
+
+Card receipts include the canonical `id`, board-local `idShort`, `shortLink`, `url`, `name`, `desc`, `dateLastActivity`, `boardId`, `listId`, and `closed`. Use the canonical `id` for every mutation. Point reads accept the `shortLink` from the `/c/<shortLink>/…` URL and work on visible archived cards and read-only boards. Supplied board and list pins must match the provider's current card coordinates. [Trello card REST operations](https://developer.atlassian.com/cloud/trello/rest/api-group-cards/), [Trello object definitions](https://developer.atlassian.com/cloud/trello/guides/rest-api/object-definitions/)
+
+The GitKraken Trello authorization requests `read`, `write`, and `account`. Active normal members and board admins have board-role permission to write. Trello can still refuse a request under Workspace restrictions. Explicit board observers and inactive or unconfirmed memberships receive `forbidden`. An absent or inconclusive board role is reported as `permission: 'unknown'` or capability `status: 'unknown'`. A paid Workspace admin can edit boards without direct membership, so Trello decides whether to allow those writes. [Trello authorization](https://developer.atlassian.com/cloud/trello/guides/rest-api/authorization/), [board permissions](https://support.atlassian.com/trello/docs/changing-permissions-on-a-board/), [Workspace admin permissions](https://support.atlassian.com/trello/docs/workspace-admin-capabilities/), [Workspace collaborator limits](https://support.atlassian.com/trello/docs/workspace-user-limit/)
+
+Create discovery reads the member's open boards with their embedded open lists in one request. It includes boards where write permission is unknown. To check a board outside the member's board listing, pass its canonical `boardId`. A pinned board returns a typed failure if it is missing, closed, or inaccessible. Invalid embedded list data is reported in `boardFailures` by board ID. If every candidate has invalid list data, discovery returns `ok: false`, `reason: 'unknown'` and all board failures. An `unknown` failure reason covers unexpected provider responses or an unclassified transport failure. It is separate from the `unknown` board role or action capability reported on a successful discovery. [Member boards API](https://developer.atlassian.com/cloud/trello/rest/api-group-members/#api-members-id-boards-get), [nested lists](https://developer.atlassian.com/cloud/trello/guides/rest-api/nested-resources/#lists-nested-resource), [board lists API](https://developer.atlassian.com/cloud/trello/rest/api-group-boards/#api-boards-id-lists-get), [list API](https://developer.atlassian.com/cloud/trello/rest/api-group-lists/#api-lists-id-get)
+
+Moves use the card update endpoint with `idList` and preserve the canonical ID, short link, and board-local number. Destinations must be different open lists on the pinned board. A different destination board returns `cross-board-move`. A move to the current list returns `invalid-input` before preflight. Restore an archived card before editing or moving it. Cards on a closed board or in a closed list remain resolvable, with mutations refused as `board-closed` or `list-unavailable`. Restore keeps the original list. [Trello card update API](https://developer.atlassian.com/cloud/trello/rest/api-group-cards/#api-cards-id-put)
+
+For permanent deletion, resolve the exact target before presenting it for confirmation. Call `deleteTrelloCard` only after approval and carry the resolved member, board, list, and card IDs, plus the confirmed short link and archived state. The same confirmation applies to open and archived cards. A successful delete is permanent. [Trello delete API](https://developer.atlassian.com/cloud/trello/rest/api-group-cards/#api-cards-id-delete), [Trello archive and delete guidance](https://support.atlassian.com/trello/docs/archiving-and-deleting-cards/)
+
+Core revalidates the pins and session before dispatch. Trello's write endpoints have no atomic precondition for the card's current board or list, so an external change can race the final read. A preflight refusal returns `mutationDispatched: false`. A definitive provider rejection returns a typed reason such as `forbidden`, `not-found`, or `rate-limit`. A lost or ambiguous mutation response returns `applied: 'maybe'`. Reconcile that outcome using a read before attempting another write. The integration runtime's `http.fetch` must send these Trello mutations in a single attempt. Follow-up proxy or connection-recovery attempts would bypass Core's preflight.
 
 ### Azure DevOps Services work item writes
 

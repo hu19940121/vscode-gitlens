@@ -3,10 +3,22 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
+import * as sinon from 'sinon';
 import { uncommitted, uncommittedStaged } from '@gitlens/git/models/revision.js';
 import { GitError } from '../../../exec/git.js';
 import type { TestRepo } from './helpers.js';
-import { addCommit, createTestRepo, makeTempDir } from './helpers.js';
+import {
+	addCommit,
+	addSubmodule,
+	checkout,
+	createBranch,
+	createTestRepo,
+	getHeadSha,
+	getRootSha,
+	makeTempDir,
+	mergeBranch,
+	setConfig,
+} from './helpers.js';
 
 suite('DiffSubProvider', () => {
 	let repo: TestRepo;
@@ -40,6 +52,62 @@ suite('DiffSubProvider', () => {
 		assert.ok(files.length > 0, 'Should have at least one changed file');
 		const diffFile = files.find(f => f.path === 'diff-test.txt');
 		assert.ok(diffFile, 'Should find diff-test.txt in diff status');
+	});
+});
+
+suite('DiffSubProvider.getChangedFilesCountByCommit', () => {
+	test('matches getChangedFilesCount for each commit in one read', async () => {
+		const r = createTestRepo();
+		try {
+			const git = (...args: string[]) => execFileSync('git', args, { cwd: r.path, stdio: 'pipe' });
+			addCommit(r.path, 'a.txt', 'one\ntwo\nthree\nfour\nfive\nsix\n', 'Add a.txt');
+			const rootSha = getRootSha(r.path);
+			const shas: string[] = [rootSha, getHeadSha(r.path)];
+
+			writeFileSync(join(r.path, 'bin.dat'), Buffer.from([0, 1, 2, 0, 255, 0]));
+			git('add', 'bin.dat');
+			git('commit', '-m', 'Add binary');
+			shas.push(getHeadSha(r.path));
+
+			git('mv', 'a.txt', 'b.txt');
+			git('commit', '-m', 'Rename a.txt');
+			shas.push(getHeadSha(r.path));
+
+			createBranch(r.path, 'side', { checkout: true });
+			addCommit(r.path, 'side.txt', 'side 1\nside 2\n', 'Add side.txt');
+			shas.push(getHeadSha(r.path));
+			checkout(r.path, 'main');
+			addCommit(r.path, 'main.txt', 'main 1\n', 'Add main.txt');
+			shas.push(getHeadSha(r.path));
+			mergeBranch(r.path, 'side', 'Merge side');
+			const mergeSha = getHeadSha(r.path);
+			shas.push(mergeSha);
+
+			git('commit', '--allow-empty', '-m', 'Empty');
+			const emptySha = getHeadSha(r.path);
+			shas.push(emptySha);
+			git('config', 'log.showRoot', 'false');
+
+			const byCommit = await r.provider.diff.getChangedFilesCountByCommit?.(r.path, shas);
+			assert.ok(byCommit);
+			assert.strictEqual(byCommit.size, shas.length);
+
+			for (const sha of shas) {
+				if (sha === rootSha || sha === emptySha) continue;
+
+				const expected = await r.provider.diff.getChangedFilesCount(r.path, sha, `${sha}^`);
+				assert.deepStrictEqual(byCommit.get(sha), expected, `stats for ${sha}`);
+			}
+
+			assert.deepStrictEqual(byCommit.get(mergeSha), { files: 1, additions: 2, deletions: 0 });
+			assert.deepStrictEqual(byCommit.get(emptySha), { files: 0, additions: 0, deletions: 0 });
+			assert.strictEqual(byCommit.get(rootSha)?.files, 1);
+
+			const empty = await r.provider.diff.getChangedFilesCountByCommit?.(r.path, []);
+			assert.strictEqual(empty?.size, 0);
+		} finally {
+			r.cleanup();
+		}
 	});
 });
 
@@ -1166,6 +1234,99 @@ suite('DiffSubProvider.getDiff — repository diff settings', () => {
 			for (const [key] of settings) {
 				git(repo.path, 'config', '--unset', key);
 			}
+		}
+	});
+});
+
+suite('DiffSubProvider — untrackedInSubmodules', () => {
+	let source: TestRepo;
+	let repo: TestRepo;
+
+	setup(() => {
+		source = createTestRepo();
+		repo = createTestRepo();
+		addSubmodule(repo.path, source.path, 'sub');
+		writeFileSync(join(repo.path, 'sub', 'untracked.txt'), 'x\n');
+	});
+
+	teardown(() => {
+		repo.cleanup();
+		source.cleanup();
+	});
+
+	test('lists a submodule holding only untracked files as modified only when asked', async () => {
+		assert.strictEqual(await repo.provider.diff.getDiffStatus(repo.path, 'HEAD'), undefined);
+
+		const expected = [{ path: 'sub', status: 'M', changes: 0 }];
+		const files = await repo.provider.diff.getDiffStatus(repo.path, 'HEAD', undefined, {
+			untrackedInSubmodules: true,
+		});
+		assert.deepStrictEqual(
+			files?.map(f => ({ path: f.path, status: f.status, changes: f.stats?.changes })),
+			expected,
+		);
+
+		const batched = await repo.provider.diff.getDiffStatus(repo.path, 'HEAD', undefined, {
+			paths: ['sub'],
+			untrackedInSubmodules: true,
+		});
+		assert.deepStrictEqual(
+			batched?.map(f => ({ path: f.path, status: f.status, changes: f.stats?.changes })),
+			expected,
+		);
+	});
+
+	test('leaves the submodule out when the repository sets diff.ignoreSubmodules', async () => {
+		setConfig(repo.path, 'diff.ignoreSubmodules', 'all');
+		const files = await repo.provider.diff.getDiffStatus(repo.path, 'HEAD', undefined, {
+			untrackedInSubmodules: true,
+		});
+		assert.strictEqual(files, undefined);
+	});
+
+	test('getDiff reads a submodule holding only untracked files as dirty only when asked, against the working tree', async () => {
+		const paths = ['sub'];
+		assert.ok(!(await repo.provider.diff.getDiff(repo.path, uncommitted, undefined, { paths: paths }))?.contents);
+
+		for (const to of [uncommitted, '', 'HEAD']) {
+			const diff = await repo.provider.diff.getDiff(repo.path, to, undefined, {
+				paths: paths,
+				untrackedInSubmodules: true,
+			});
+			assert.ok(diff?.contents.includes('Subproject commit'), JSON.stringify(to));
+			assert.ok(diff?.contents.includes('-dirty'), JSON.stringify(to));
+		}
+
+		const parsed = await repo.provider.diff.getParsedDiff(repo.path, uncommitted, undefined, {
+			paths: paths,
+			untrackedInSubmodules: true,
+		});
+		assert.deepStrictEqual(
+			parsed?.files.map(f => f.path),
+			['sub'],
+		);
+		assert.ok(parsed?.files[0]?.hunks.some(h => h.content.includes('-dirty')));
+	});
+
+	test('getDiff does not apply untrackedInSubmodules to a diff that does not read the working tree', async () => {
+		const sha = getHeadSha(repo.path);
+		const spy = sinon.spy(repo.provider.git as unknown as { runCore: (...args: unknown[]) => unknown }, 'runCore');
+		try {
+			for (const to of [uncommitted, uncommittedStaged, sha]) {
+				spy.resetHistory();
+				await repo.provider.diff.getDiff(repo.path, to, undefined, {
+					paths: ['sub'],
+					untrackedInSubmodules: true,
+				});
+				const forced = spy
+					.getCalls()
+					.some(c =>
+						(c.args[0] as { configs?: readonly string[] }).configs?.includes('diff.ignoreSubmodules=none'),
+					);
+				assert.strictEqual(forced, to === uncommitted, JSON.stringify(to));
+			}
+		} finally {
+			spy.restore();
 		}
 	});
 });

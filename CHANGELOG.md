@@ -8,6 +8,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 
 ### Added
 
+- Adds agent attribution &mdash; the _Commit Graph_ shows the icon of the AI agent that authored or assisted with each commit before its author, and _Inspect_ and the _Commit Graph_'s details show it as a chip ahead of the commit's autolinks, with details in the author's hover; GitLens recognizes Claude, Codex, Copilot, Cursor, Augment, Antigravity, OpenCode, Jules, Devin, Kiro, Trae, Windsurf, Aider, Amp and Ona from the commit's author, committer and `Co-authored-by` trailers; hide the _Commit Graph_ icons with `gitlens.graph.showAgentAttribution`
 - Adds remote setup for hosts GitLens doesn't recognize &mdash; _Open on Remote_, _Copy Remote URL_ and _Create Pull Request on Remote_ now ask what runs on the host, save a verified `gitlens.remotes` rule, and then finish what you started ([#6230](https://github.com/gitkraken/vscode-gitlens/issues/6230))
   - Supports GitHub Enterprise Server, GitLab Self-Managed, Bitbucket Data Center, Gitea or Forgejo, Azure DevOps Server and Gerrit
   - Confirms with a sample link and offers _Undo_, _Edit Rule_ and connecting the host's integration for pull requests
@@ -46,6 +47,8 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Improves _Commit Graph_ performance &mdash; scrolling does less style and layout work, and pull request and upstream details are requested only for the branches on screen, redrawing only the rows an answer affects
 - Improves the accessibility of the _Commit Graph_ overview bar &mdash; screen readers hear a pill's uncommitted, unpushed and agent states, arrow keys, <kbd>Home</kbd> and <kbd>End</kbd> move between pills, the menu key or <kbd>Shift+F10</kbd> opens a pill's context menu, and the merge target jump says whether it can jump
 - Shows a specific error on macOS when Git can't run because the Xcode license agreement hasn't been accepted, with the command to accept it, instead of reporting that Git couldn't be found ([#6343](https://github.com/gitkraken/vscode-gitlens/issues/6343))
+- Updates an open _Commit Graph_ tooltip in place when what it describes changes, such as a branch's ahead and behind counts after a fetch, instead of keeping the old text until you hover again ([#6573](https://github.com/gitkraken/vscode-gitlens/issues/6573))
+- Shows each agent's own icon for Antigravity, Augment, Cursor, Grok, Jules, Pi, Trae, Windsurf and Zed, such as on the terminal GitLens opens when you send work to one of them, instead of a generic robot
 
 ### Fixed
 
@@ -73,6 +76,10 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Fixes the _Repositories_ view's _Stashes_, _Remotes_ and _Tags_ sections not updating until a manual refresh, such as after dropping a stash ([#4829](https://github.com/gitkraken/vscode-gitlens/issues/4829))
 - Fixes _Add Remote_ rejecting local-folder URLs such as `file://`, absolute paths, Windows drive paths and UNC shares ([#4117](https://github.com/gitkraken/vscode-gitlens/issues/4117))
 - Fixes _Force Create Tag_ not passing `--force` to Git, so it failed like a normal create when the tag already existed ([#4256](https://github.com/gitkraken/vscode-gitlens/issues/4256))
+- Fixes the _Commit Graph_'s lane fold tooltips and screen reader labels saying "1 commits" for a lane with one commit ([#6572](https://github.com/gitkraken/vscode-gitlens/issues/6572))
+- Fixes GitLens not recognizing SSH remotes written as `host:path` without a user, such as an SSH host alias `myalias:org/repo.git` &mdash; they now get the same remote features and remote setup as `git@host:path`, and _Add Remote_ accepts them ([#6564](https://github.com/gitkraken/vscode-gitlens/issues/6564))
+- Fixes the _Commit Graph_ overview bar sometimes never marking a worktree's unpublished branch as unpushed for the rest of the session ([#6569](https://github.com/gitkraken/vscode-gitlens/issues/6569))
+- Fixes the GitKraken CLI and GitKraken MCP failing to install automatically when AI is turned on after VS Code starts, and later attempts failing because the CLI file was in use &mdash; GitLens now replaces the CLI without writing over a running copy ([#6565](https://github.com/gitkraken/vscode-gitlens/issues/6565))
 - Fixes the AI model shown for composing commits, reviewing changes, and resolving conflicts staying on the previous default after you change the default AI model in GitLens, until the window is reloaded ([#6353](https://github.com/gitkraken/vscode-gitlens/issues/6353))
 - Fixes GitKraken MCP _Start Work_ waiting on a base branch picker when the issue's repository is open but GitLens only remembers clones that have since moved or been deleted &mdash; GitLens now finds the open clone, and when it can't find the repository or its default branch, _Start Work_ over MCP returns an error instead of asking ([#6122](https://github.com/gitkraken/vscode-gitlens/issues/6122))
 - Fixes the GitKraken MCP _Launchpad_ tool returning pull requests without GitLens Pro &mdash; it now refuses with a sign-in, email verification, or upgrade message ([#5681](https://github.com/gitkraken/vscode-gitlens/issues/5681))

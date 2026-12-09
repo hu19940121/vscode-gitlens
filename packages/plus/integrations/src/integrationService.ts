@@ -80,6 +80,19 @@ import type {
 	PullRequestWriteTargetOptions,
 } from './manager.js';
 import type {
+	AsanaTaskCreateOptions,
+	AsanaTaskCreateOptionsResult,
+	AsanaTaskDeleteOptions,
+	AsanaTaskDeleteResult,
+	AsanaTaskWriteAccountResult,
+	AsanaTaskWriteFailure,
+	AsanaTaskWriteOptions,
+	AsanaTaskWriteOptionsResult,
+	AsanaTaskWriteResult,
+	AsanaTaskWriteScope,
+	AsanaTaskWriteTargetOptions,
+} from './models/asanaTaskWrites.js';
+import type {
 	AzurePullRequestCreateCapabilityOptions,
 	AzurePullRequestCreateCapabilityResult,
 	AzurePullRequestWriteFailure,
@@ -162,7 +175,30 @@ import type {
 	IssueTrackerWriteTargetOptions,
 	IssueTrackerWriteTargetResult,
 } from './models/issueTrackerWrites.js';
+import type {
+	LinearIssueCreateOptions,
+	LinearIssueCreateOptionsResult,
+	LinearIssueDeleteOptions,
+	LinearIssueDeleteResult,
+	LinearIssueWriteOptions,
+	LinearIssueWriteOptionsResult,
+	LinearIssueWriteResult,
+	LinearIssueWriteScope,
+	LinearIssueWriteTargetOptions,
+} from './models/linearIssueWrites.js';
 import type { IntegrationKey, IntegrationResult, SearchMyPullRequestsOptions } from './models/publicIntegration.js';
+import type {
+	TrelloCardCreateOptions,
+	TrelloCardCreateOptionsResult,
+	TrelloCardDeleteOptions,
+	TrelloCardDeleteResult,
+	TrelloCardWriteFailure,
+	TrelloCardWriteOptions,
+	TrelloCardWriteOptionsResult,
+	TrelloCardWriteResult,
+	TrelloCardWriteScope,
+	TrelloCardWriteTargetOptions,
+} from './models/trelloCardWrites.js';
 import type {
 	AzureServerWorkItemWriteScope,
 	WorkItemAddress,
@@ -180,6 +216,9 @@ import type {
 import type { SupportedFilters } from './providerFilters.js';
 import type { ApiClients } from './providers/apiClients.js';
 import { createApiClients } from './providers/apiClients.js';
+import type { AsanaIntegration } from './providers/asana.js';
+import type { AsanaTaskWriter, isAsanaTaskWriteScope } from './providers/asanaTaskWrites.js';
+import type { AsanaTaskWriteConnection, toAsanaTaskWriteFailure } from './providers/asanaTaskWriteTransport.js';
 import type { AzureDevOpsIntegration } from './providers/azureDevOps.js';
 import type { AzureDevOpsServerIntegration } from './providers/azureDevOpsServer.js';
 import { toAzurePullRequestWriteFailure } from './providers/azurePullRequestWriteErrors.js';
@@ -213,6 +252,9 @@ import type { JiraServerIntegration } from './providers/jira-server.js';
 import { toJiraIssueWriteFailure } from './providers/jiraIssueWriteErrors.js';
 import type { JiraIssueWriter } from './providers/jiraIssueWrites.js';
 import { isJiraWriteIdentifier } from './providers/jiraIssueWrites.js';
+import type { LinearIntegration } from './providers/linear.js';
+import type { isLinearIssueWriteScope, LinearIssueWriter } from './providers/linearIssueWrites.js';
+import type { LinearIssueWriteConnection, toLinearIssueWriteFailure } from './providers/linearIssueWriteTransport.js';
 import { providersMetadata } from './providers/metadata.js';
 import type {
 	IssueFilter,
@@ -223,6 +265,9 @@ import type {
 	PullRequestFilter,
 } from './providers/models.js';
 import type { ProvidersApi } from './providers/providersApi.js';
+import type { TrelloIntegration } from './providers/trello.js';
+import type { isTrelloCardWriteScope, TrelloCardWriter } from './providers/trelloCardWrites.js';
+import type { toTrelloCardWriteFailure, TrelloCardWriteConnection } from './providers/trelloCardWriteTransport.js';
 import { providerFanOutConcurrency } from './providers/utils/providerPaging.js';
 import { getAutolinkReferences } from './reads/autolinks.js';
 import { broadenIssues } from './reads/broaden.js';
@@ -304,9 +349,24 @@ export interface IntegrationConnectionChangeEvent extends ConnectionStateChangeE
 const maxSmallIntegerV8 = 2 ** 30 - 1; // Max number that can be stored in V8's smis (small integers)
 const resourceLookupTimeoutMs = 10 * 1000;
 
-type GitLabWriterFactories = {
-	issue: (transport: GitLabWriteTransport) => GitLabIssueWriter;
-	mergeRequest: (transport: GitLabWriteTransport) => GitLabMergeRequestWriter;
+type IntegrationWriterFactories = {
+	asanaTask: {
+		create: (connection: AsanaTaskWriteConnection) => AsanaTaskWriter;
+		validateScope: typeof isAsanaTaskWriteScope;
+		toFailure: typeof toAsanaTaskWriteFailure;
+	};
+	gitLabIssue: (transport: GitLabWriteTransport) => GitLabIssueWriter;
+	gitLabMergeRequest: (transport: GitLabWriteTransport) => GitLabMergeRequestWriter;
+	linearIssue: {
+		create: (connection: LinearIssueWriteConnection) => LinearIssueWriter;
+		validateScope: typeof isLinearIssueWriteScope;
+		toFailure: typeof toLinearIssueWriteFailure;
+	};
+	trelloCard: {
+		create: (connection: TrelloCardWriteConnection) => TrelloCardWriter;
+		validateScope: typeof isTrelloCardWriteScope;
+		toFailure: typeof toTrelloCardWriteFailure;
+	};
 };
 
 export class IntegrationService implements Disposable, IntegrationManager, RepositoryResolutionContext {
@@ -341,7 +401,7 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 		private readonly authenticationService: IntegrationAuthenticationService,
 		private readonly configuredIntegrationService: ConfiguredIntegrationService,
 		private readonly ctx: IntegrationServiceContext,
-		private readonly gitLabWriters?: GitLabWriterFactories,
+		private readonly writers?: IntegrationWriterFactories,
 	) {
 		this._disposable = fromDisposables(
 			configuredIntegrationService.onWillChangeSession(({ integrationId, session, previousDomain }) => {
@@ -2058,7 +2118,7 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 		access: 'read' | 'write',
 		run: (writer: GitLabIssueWriter) => Promise<T>,
 	): Promise<T | GitLabIssueWriteFailure> {
-		return this.withGitLabWriter(scope, access, this.gitLabWriters?.issue, run);
+		return this.withGitLabWriter(scope, access, this.writers?.gitLabIssue, run);
 	}
 
 	getGitLabMergeRequestCreateOptions(
@@ -2092,16 +2152,12 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 		return this.withGitLabMergeRequestWriter(input, 'write', writer => writer.delete(input));
 	}
 
-	private async withGitLabMergeRequestWriter<T>(
+	private withGitLabMergeRequestWriter<T>(
 		scope: GitLabMergeRequestWriteScope,
 		access: 'read' | 'write',
 		run: (writer: GitLabMergeRequestWriter) => Promise<T>,
 	): Promise<T | GitLabIssueWriteFailure> {
-		if (scope.providerId !== GitCloudHostIntegrationId.GitLab) {
-			return gitLabWriteFailure('unsupported');
-		}
-
-		return this.withGitLabWriter(scope, access, this.gitLabWriters?.mergeRequest, run);
+		return this.withGitLabWriter(scope, access, this.writers?.gitLabMergeRequest, run);
 	}
 
 	private async withGitLabWriter<W, T>(
@@ -2161,6 +2217,213 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 			return access === 'read' && !(await selected.isCurrent()) ? gitLabWriteFailure('no-connection') : result;
 		} catch (ex) {
 			return toGitLabPreflightFailure(ex);
+		}
+	}
+
+	getLinearIssueCreateOptions(options: LinearIssueCreateOptions): Promise<LinearIssueCreateOptionsResult> {
+		const input = { ...options };
+		return this.withLinearIssueWriter(input, 'read', writer => writer.getCreateOptions(input));
+	}
+
+	getLinearIssueWriteOptions(options: LinearIssueWriteTargetOptions): Promise<LinearIssueWriteOptionsResult> {
+		const input = { ...options };
+		return this.withLinearIssueWriter(input, 'read', writer => writer.getIssueOptions(input));
+	}
+
+	resolveLinearIssueWriteTarget(options: LinearIssueWriteTargetOptions): Promise<LinearIssueWriteResult> {
+		const input = { ...options };
+		return this.withLinearIssueWriter(input, 'read', writer => writer.resolveTarget(input));
+	}
+
+	writeLinearIssue(options: LinearIssueWriteOptions): Promise<LinearIssueWriteResult> {
+		const input = { ...options };
+		return this.withLinearIssueWriter(input, 'write', writer => writer.write(input));
+	}
+
+	deleteLinearIssue(options: LinearIssueDeleteOptions): Promise<LinearIssueDeleteResult> {
+		const input = { ...options };
+		return this.withLinearIssueWriter(input, 'write', writer => writer.delete(input));
+	}
+
+	private async withLinearIssueWriter<T>(
+		options: Omit<LinearIssueWriteScope, 'teamId'> & { teamId?: string },
+		access: 'read' | 'write',
+		run: (writer: LinearIssueWriter) => Promise<T>,
+	): Promise<T | IssueTrackerWriteFailure> {
+		const factory = this.writers?.linearIssue;
+		if (factory == null) return { ok: false, reason: 'unsupported', mutationDispatched: false };
+		if (!factory.validateScope(options, access === 'write')) {
+			return { ok: false, reason: 'invalid-input', mutationDispatched: false };
+		}
+
+		try {
+			const providerId = IssuesCloudHostIntegrationId.Linear;
+			const selection = await this.configuredIntegrationService.captureConnectionSelection(
+				providerId,
+				options.connectionId,
+			);
+			if (!selection?.isCurrent()) return { ok: false, reason: 'no-connection', mutationDispatched: false };
+
+			const integration = (await this.get(providerId)) as LinearIntegration | undefined;
+			const connection = await integration?.getIssueWriteConnection(selection.connection, selection.isCurrent);
+			if (connection == null) return { ok: false, reason: 'no-connection', mutationDispatched: false };
+
+			const writer = factory.create(connection);
+			const result = await run(writer);
+			if (access === 'read') {
+				await writer.verify();
+			}
+
+			return result;
+		} catch (ex) {
+			return factory.toFailure(ex);
+		}
+	}
+
+	getAsanaTaskWriteAccount(options: AsanaTaskWriteScope): Promise<AsanaTaskWriteAccountResult> {
+		const input = { ...options };
+		return this.withAsanaTaskWriter(input, 'read', writer => writer.getAccount(input));
+	}
+
+	getAsanaTaskCreateOptions(options: AsanaTaskCreateOptions): Promise<AsanaTaskCreateOptionsResult> {
+		const input = {
+			...options,
+			...(Array.isArray(options.projectIds) && { projectIds: [...options.projectIds] }),
+		};
+		return this.withAsanaTaskWriter(input, 'read', writer => writer.getCreateOptions(input));
+	}
+
+	resolveAsanaTaskWriteTarget(options: AsanaTaskWriteTargetOptions): Promise<AsanaTaskWriteOptionsResult> {
+		const input = { ...options };
+		return this.withAsanaTaskWriter(input, 'read', writer => writer.resolveTarget(input));
+	}
+
+	writeAsanaTask(options: AsanaTaskWriteOptions): Promise<AsanaTaskWriteResult> {
+		const input = { ...options };
+		return this.withAsanaTaskWriter(input, 'write', writer => writer.write(input));
+	}
+
+	deleteAsanaTask(options: AsanaTaskDeleteOptions): Promise<AsanaTaskDeleteResult> {
+		const input = {
+			...options,
+			...(Array.isArray(options.membershipProjectIds) && {
+				membershipProjectIds: [...options.membershipProjectIds],
+			}),
+		};
+		return this.withAsanaTaskWriter(input, 'write', writer => writer.delete(input));
+	}
+
+	private withAsanaTaskWriter<T>(
+		options: AsanaTaskWriteScope,
+		access: 'read' | 'write',
+		run: (writer: AsanaTaskWriter) => Promise<T>,
+	): Promise<T | AsanaTaskWriteFailure> {
+		return this.withPinnedWriter(
+			IssuesCloudHostIntegrationId.Asana,
+			this.writers?.asanaTask,
+			(integration: AsanaIntegration, connection, isCurrent) =>
+				integration.getTaskWriteConnection(connection, isCurrent),
+			options,
+			access,
+			run,
+		);
+	}
+
+	getTrelloCardCreateOptions(options: TrelloCardCreateOptions): Promise<TrelloCardCreateOptionsResult> {
+		const input = { ...options };
+		return this.withTrelloCardWriter(input, 'read', writer => writer.getCreateOptions(input));
+	}
+
+	getTrelloCardWriteOptions(options: TrelloCardWriteTargetOptions): Promise<TrelloCardWriteOptionsResult> {
+		return this.resolveTrelloCardWriteTarget(options);
+	}
+
+	resolveTrelloCardWriteTarget(options: TrelloCardWriteTargetOptions): Promise<TrelloCardWriteOptionsResult> {
+		const input = { ...options };
+		return this.withTrelloCardWriter(input, 'read', writer => writer.resolveTarget(input));
+	}
+
+	writeTrelloCard(options: TrelloCardWriteOptions): Promise<TrelloCardWriteResult> {
+		const input = { ...options };
+		return this.withTrelloCardWriter(input, 'write', writer => writer.write(input));
+	}
+
+	deleteTrelloCard(options: TrelloCardDeleteOptions): Promise<TrelloCardDeleteResult> {
+		const input = { ...options };
+		return this.withTrelloCardWriter(input, 'write', writer => writer.delete(input));
+	}
+
+	private withTrelloCardWriter<T>(
+		options: TrelloCardWriteScope,
+		access: 'read' | 'write',
+		run: (writer: TrelloCardWriter) => Promise<T>,
+	): Promise<T | TrelloCardWriteFailure> {
+		return this.withPinnedWriter(
+			IssuesCloudHostIntegrationId.Trello,
+			this.writers?.trelloCard,
+			(integration: TrelloIntegration, connection, isCurrent) =>
+				integration.getCardWriteConnection(connection, isCurrent),
+			options,
+			access,
+			run,
+		);
+	}
+
+	private async withPinnedWriter<
+		I,
+		C,
+		S extends { connectionId: string },
+		W extends { verify(): Promise<void> },
+		F extends { ok: false },
+		T,
+	>(
+		providerId: IssuesCloudHostIntegrationId.Asana | IssuesCloudHostIntegrationId.Trello,
+		factory:
+			| {
+					create: (connection: C) => W;
+					validateScope: (scope: S, mutation: boolean) => boolean;
+					toFailure: (ex: unknown) => F;
+			  }
+			| undefined,
+		getConnection: (
+			integration: I,
+			connection: ConfiguredIntegrationDescriptor,
+			isCurrent: () => boolean,
+		) => Promise<C | undefined>,
+		options: S,
+		access: 'read' | 'write',
+		run: (writer: W) => Promise<T>,
+	): Promise<
+		T | F | { ok: false; reason: 'unsupported' | 'invalid-input' | 'no-connection'; mutationDispatched: false }
+	> {
+		if (factory == null) return { ok: false, reason: 'unsupported', mutationDispatched: false };
+		if (!factory.validateScope(options, access === 'write')) {
+			return { ok: false, reason: 'invalid-input', mutationDispatched: false };
+		}
+
+		try {
+			const selection = await this.configuredIntegrationService.captureConnectionSelection(
+				providerId,
+				options.connectionId,
+			);
+			if (!selection?.isCurrent()) return { ok: false, reason: 'no-connection', mutationDispatched: false };
+
+			const integration = (await this.get(providerId)) as I | undefined;
+			const connection =
+				integration != null
+					? await getConnection(integration, selection.connection, selection.isCurrent)
+					: undefined;
+			if (connection == null) return { ok: false, reason: 'no-connection', mutationDispatched: false };
+
+			const writer = factory.create(connection);
+			const result = await run(writer);
+			if (access === 'read') {
+				await writer.verify();
+			}
+
+			return result;
+		} catch (ex) {
+			return factory.toFailure(ex);
 		}
 	}
 
@@ -3352,13 +3615,13 @@ export class IntegrationService implements Disposable, IntegrationManager, Repos
 /** Internal factory used by the GitLens host and integration tests that need the full service surface. */
 export function createIntegrationService(
 	ctx: IntegrationServiceContext,
-	gitLabWriters?: GitLabWriterFactories,
+	writers?: IntegrationWriterFactories,
 ): IntegrationService {
 	const configured = new ConfiguredIntegrationService(ctx);
 	const cloud = new CloudIntegrationService(ctx);
 	let service: IntegrationService;
 	const auth = new IntegrationAuthenticationService(configured, ctx, () => service, cloud);
-	service = new IntegrationService(auth, configured, ctx, gitLabWriters);
+	service = new IntegrationService(auth, configured, ctx, writers);
 	void purgeRetiredIntegrationStorage(ctx, configured);
 	void purgeJiraDiscoveryStorage(ctx);
 	return service;

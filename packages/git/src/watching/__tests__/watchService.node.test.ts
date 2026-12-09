@@ -1008,7 +1008,6 @@ describe('RepositoryWatchService', () => {
 			const repoEvents: string[] = [];
 			const workingTreeEvents: string[] = [];
 			service.onDidChangeRepository(e => repoEvents.push(e.repoPath));
-			service.onDidChangeWorkingTree(p => workingTreeEvents.push(p));
 
 			const handle = service.watch(raw, standardGitDir('C:/repo/.git'));
 			assertHandle(handle);
@@ -1022,6 +1021,7 @@ describe('RepositoryWatchService', () => {
 
 			const repoSub = handle.session.subscribe();
 			const wtSub = handle.session.subscribeToWorkingTree();
+			service.onDidChangeWorkingTree(p => workingTreeEvents.push(p));
 			const [gitDirWatcher, wtWatcher] = watchers;
 			assert.ok(gitDirWatcher != null && wtWatcher != null);
 
@@ -1511,6 +1511,127 @@ describe('RepositoryWatchService', () => {
 				assert.strictEqual(service.isWorkingTreeStarting('/repo'), true);
 
 				wtSub.dispose();
+				handle.dispose();
+				service.dispose();
+			});
+		});
+
+		describe('isWorkingTreeWatched', () => {
+			it('is true only while the .git directory is watched and the working-tree watch is live', () => {
+				const { factory, watchers } = createMockFactory();
+				const service = new RepositoryWatchService({ watchingProvider: { ...factory, callsOnDidStart: true } });
+				const handle = service.watch('/repo', standardGitDir('/repo/.git'));
+				assertHandle(handle);
+				const wtSub = handle.session.subscribeToWorkingTree();
+				watchers.find(w => w.basePath === '/repo')!.start();
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), false, 'no repo subscriber');
+
+				const sub = handle.session.subscribe();
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), true);
+
+				wtSub.dispose();
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), false, 'no working-tree subscriber');
+
+				const again = handle.session.subscribeToWorkingTree();
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), false, 'the new watch has yet to go live');
+
+				watchers
+					.filter(w => w.basePath === '/repo')
+					.at(-1)!
+					.start();
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), true);
+
+				again.dispose();
+				sub.dispose();
+				handle.dispose();
+				service.dispose();
+			});
+
+			it('is false while the working-tree watch is unreliable, and each return to a live reliable watch fires onDidChangeWorkingTree', () => {
+				const { factory, watchers } = createMockFactory();
+				const service = new RepositoryWatchService({
+					watchingProvider: factory,
+					polling: { stat: () => Promise.resolve(undefined) },
+				});
+				let fired = 0;
+				service.onDidChangeWorkingTree(() => fired++);
+				const handle = service.watch('/repo', standardGitDir('/repo/.git'));
+				assertHandle(handle);
+				const sub = handle.session.subscribe();
+
+				const wtSub = handle.session.subscribeToWorkingTree();
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), true);
+				assert.strictEqual(fired, 1, 'went live');
+
+				wtSub.dispose();
+				const again = handle.session.subscribeToWorkingTree();
+				assert.strictEqual(fired, 2, 'went live again after the watch stopped');
+
+				const watcher = watchers.filter(w => w.basePath === '/repo').at(-1)!;
+				watcher.report('unreliable');
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), false);
+				assert.strictEqual(fired, 2);
+
+				watcher.report('reliable');
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), true);
+				assert.strictEqual(fired, 3, 'reliable again');
+
+				again.dispose();
+				sub.dispose();
+				handle.dispose();
+				service.dispose();
+			});
+
+			it('is false while the .git directory is polled in place of its watcher', () => {
+				const { factory, watchers } = createMockFactory();
+				const service = new RepositoryWatchService({
+					watchingProvider: factory,
+					polling: { stat: () => Promise.resolve(undefined) },
+				});
+				const handle = service.watch('/repo', standardGitDir('/repo/.git'));
+				assertHandle(handle);
+				const sub = handle.session.subscribe();
+				const wtSub = handle.session.subscribeToWorkingTree();
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), true);
+
+				const root = watchers.find(w => w.basePath === '/repo/.git')!;
+				root.report('unwatchable');
+				assert.strictEqual(service.isRepoWatched('/repo'), true, 'polled still counts as watched');
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), false);
+
+				root.report('reliable');
+				assert.strictEqual(service.isWorkingTreeWatched('/repo'), true);
+
+				wtSub.dispose();
+				sub.dispose();
+				handle.dispose();
+				service.dispose();
+			});
+
+			it('is false for a linked worktree while its common files are polled, announcing each change of it', () => {
+				const { factory, watchers } = createMockFactory();
+				const service = new RepositoryWatchService({
+					watchingProvider: factory,
+					polling: { stat: () => Promise.resolve(undefined) },
+				});
+				const modes: string[] = [];
+				service.onDidChangeWatchMode(e => modes.push(`${e.repoPath} ${e.mode}`));
+				const handle = service.watch('/worktrees/A', worktreeGitDir('/repo/.git/worktrees/A', '/repo/.git'));
+				assertHandle(handle);
+				const sub = handle.session.subscribe();
+				const wtSub = handle.session.subscribeToWorkingTree();
+				assert.strictEqual(service.isWorkingTreeWatched('/worktrees/A'), true);
+
+				const common = watchers.find(w => w.basePath === '/repo/.git')!;
+				common.report('unwatchable');
+				assert.strictEqual(service.isWorkingTreeWatched('/worktrees/A'), false);
+
+				common.report('reliable');
+				assert.strictEqual(service.isWorkingTreeWatched('/worktrees/A'), true);
+				assert.deepStrictEqual(modes, ['/worktrees/A poll', '/worktrees/A events']);
+
+				wtSub.dispose();
+				sub.dispose();
 				handle.dispose();
 				service.dispose();
 			});
@@ -2860,9 +2981,9 @@ describe('RepositoryWatchService', () => {
 			const sets = [['dist'], ['dist', 'out'], ['out']];
 			const { service, handle, watchers } = startService(true, async () => sets[Math.min(reads++, 2)]);
 
+			const wtSub = handle.session.subscribeToWorkingTree({ delayMs: 30 });
 			const received: string[] = [];
 			service.onDidChangeWorkingTree(p => received.push(p));
-			const wtSub = handle.session.subscribeToWorkingTree({ delayMs: 30 });
 
 			await delay(100);
 			assert.strictEqual(workingTreeWatchers(watchers).length, 2);

@@ -5,7 +5,7 @@ import type { IssueResourceDescriptor, ResourceDescriptor } from '@gitlens/git/m
 import { isIssueResourceDescriptor } from '@gitlens/git/utils/resourceDescriptor.utils.js';
 import { PromiseCache } from '@gitlens/utils/promiseCache.js';
 import type { IntegrationAuthenticationProviderDescriptor } from '../authentication/integrationAuthenticationProvider.js';
-import type { ProviderAuthenticationSession } from '../authentication/models.js';
+import type { ConfiguredIntegrationDescriptor, ProviderAuthenticationSession } from '../authentication/models.js';
 import { toTokenWithInfo } from '../authentication/models.js';
 import { IssuesCloudHostIntegrationId } from '../constants.js';
 import { IntegrationReadUnavailableError } from '../errors.js';
@@ -13,6 +13,7 @@ import type { IssuesForProjectOptions, ProjectIssuesDrain } from '../models/issu
 import { IssuesIntegration } from '../models/issuesIntegration.js';
 import { providersMetadata } from './metadata.js';
 import { fromProviderIssue, toIssueShape } from './models.js';
+import type { TrelloCardWriteConnection } from './trelloCardWriteTransport.js';
 
 const metadata = providersMetadata[IssuesCloudHostIntegrationId.Trello];
 const authProvider = Object.freeze({ id: metadata.id, scopes: metadata.scopes });
@@ -24,6 +25,24 @@ export interface TrelloBoardDescriptor extends IssueResourceDescriptor {}
 
 export class TrelloIntegration extends IssuesIntegration<IssuesCloudHostIntegrationId.Trello> {
 	readonly authProvider: IntegrationAuthenticationProviderDescriptor = authProvider;
+
+	async getCardWriteConnection(
+		connection: ConfiguredIntegrationDescriptor,
+		isSelectionCurrent: () => boolean,
+	): Promise<TrelloCardWriteConnection | undefined> {
+		const pinned = await this.getPinnedWriteSession(connection, isSelectionCurrent, session =>
+			Boolean(this.appKeyFor(session)),
+		);
+		const appKey = pinned != null ? this.appKeyFor(pinned.session) : undefined;
+		if (pinned == null || !appKey) return undefined;
+
+		return {
+			appKey: appKey,
+			accessToken: pinned.session.accessToken,
+			isCurrent: pinned.isCurrent,
+			isRetired: pinned.isRetired,
+		};
+	}
 
 	override get id(): IssuesCloudHostIntegrationId.Trello {
 		return IssuesCloudHostIntegrationId.Trello;

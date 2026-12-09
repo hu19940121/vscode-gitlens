@@ -12,8 +12,15 @@ import { createIntegrationService } from './integrationService.js';
 import type { IntegrationManager } from './manager.js';
 import type { IntegrationManagerContext } from './managerContext.js';
 import { toIntegrationServiceContext } from './managerContext.js';
+import { AsanaTaskWriter, isAsanaTaskWriteScope } from './providers/asanaTaskWrites.js';
+import { AsanaTaskWriteTransport, toAsanaTaskWriteFailure } from './providers/asanaTaskWriteTransport.js';
 import { GitLabIssueWriter } from './providers/gitlab/issueWrites.js';
 import { GitLabMergeRequestWriter } from './providers/gitlab/mergeRequestWrites.js';
+import { isLinearIssueWriteScope, LinearIssueWriter } from './providers/linearIssueWrites.js';
+import { LinearIssueWriteTransport, toLinearIssueWriteFailure } from './providers/linearIssueWriteTransport.js';
+import { createProviderApiRequest } from './providers/providerApiClient.js';
+import { isTrelloCardWriteScope, TrelloCardWriter } from './providers/trelloCardWrites.js';
+import { toTrelloCardWriteFailure, TrelloCardWriteTransport } from './providers/trelloCardWriteTransport.js';
 
 export type { Autolink, AutolinkReference, DynamicAutolinkReference, RefSet } from '@gitlens/git/models/autolink.js';
 export type { ProviderReference } from '@gitlens/git/models/remoteProvider.js';
@@ -108,6 +115,60 @@ export type {
 	IssueTrackerWriteTargetOptions,
 	IssueTrackerWriteTargetResult,
 } from './models/issueTrackerWrites.js';
+export type {
+	LinearIssueCreateOptions,
+	LinearIssueCreateOptionsResult,
+	LinearIssueDeleteOptions,
+	LinearIssueDeleteResult,
+	LinearIssueMutationTarget,
+	LinearIssueReceipt,
+	LinearIssueWorkflowState,
+	LinearIssueWriteOptions,
+	LinearIssueWriteOptionsResult,
+	LinearIssueWriteResult,
+	LinearIssueWriteScope,
+	LinearIssueWriteTargetOptions,
+} from './models/linearIssueWrites.js';
+export type {
+	AsanaTaskAssignee,
+	AsanaTaskCreateOptions,
+	AsanaTaskCreateOptionsResult,
+	AsanaTaskDeleteOptions,
+	AsanaTaskDeleteResult,
+	AsanaTaskMembership,
+	AsanaTaskMutationTarget,
+	AsanaTaskReceipt,
+	AsanaTaskWriteAccount,
+	AsanaTaskWriteAccountResult,
+	AsanaTaskWriteCapability,
+	AsanaTaskWriteFailure,
+	AsanaTaskWriteOptions,
+	AsanaTaskWriteOptionsResult,
+	AsanaTaskWriteProject,
+	AsanaTaskWriteResult,
+	AsanaTaskWriteScope,
+	AsanaTaskWriteSection,
+	AsanaTaskWriteTargetOptions,
+	AsanaTaskWriteWorkspace,
+} from './models/asanaTaskWrites.js';
+export type {
+	TrelloCardCreateOptions,
+	TrelloCardCreateOptionsResult,
+	TrelloCardDeleteOptions,
+	TrelloCardDeleteResult,
+	TrelloCardMutationTarget,
+	TrelloCardReceipt,
+	TrelloCardWriteAccount,
+	TrelloCardWriteBoard,
+	TrelloCardWriteCapability,
+	TrelloCardWriteFailure,
+	TrelloCardWriteList,
+	TrelloCardWriteOptions,
+	TrelloCardWriteOptionsResult,
+	TrelloCardWriteResult,
+	TrelloCardWriteScope,
+	TrelloCardWriteTargetOptions,
+} from './models/trelloCardWrites.js';
 export type {
 	AzurePullRequestCreateCapabilityOptions,
 	AzurePullRequestCreateCapabilityResult,
@@ -212,9 +273,32 @@ export type {
  * own VS Code subscriptions.
  */
 export function createIntegrationManager(ctx: IntegrationManagerContext): IntegrationManager {
+	const http = ctx.http;
+	const linearRequest = createProviderApiRequest((input, init) => http.fetch(input, init), http.userAgent, true);
+	const trelloRequest = createProviderApiRequest((input, init) => http.fetch(input, init), http.userAgent);
+	const asanaRequest = createProviderApiRequest((input, init) => http.fetch(input, init), http.userAgent);
+	const activeTrelloWrites = new Set<string>();
+	const activeAsanaWrites = new Set<string>();
 	return createIntegrationService(toIntegrationServiceContext(ctx), {
-		issue: transport => new GitLabIssueWriter(transport),
-		mergeRequest: transport => new GitLabMergeRequestWriter(transport),
+		asanaTask: {
+			create: connection =>
+				new AsanaTaskWriter(new AsanaTaskWriteTransport(asanaRequest, connection), activeAsanaWrites),
+			validateScope: isAsanaTaskWriteScope,
+			toFailure: toAsanaTaskWriteFailure,
+		},
+		gitLabIssue: transport => new GitLabIssueWriter(transport),
+		gitLabMergeRequest: transport => new GitLabMergeRequestWriter(transport),
+		linearIssue: {
+			create: connection => new LinearIssueWriter(new LinearIssueWriteTransport(linearRequest, connection)),
+			validateScope: isLinearIssueWriteScope,
+			toFailure: toLinearIssueWriteFailure,
+		},
+		trelloCard: {
+			create: connection =>
+				new TrelloCardWriter(new TrelloCardWriteTransport(trelloRequest, connection), activeTrelloWrites),
+			validateScope: isTrelloCardWriteScope,
+			toFailure: toTrelloCardWriteFailure,
+		},
 	});
 }
 

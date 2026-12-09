@@ -7,7 +7,7 @@ import { GitStatus } from '@gitlens/git/models/status.js';
 import type { GitStatusFile } from '@gitlens/git/models/statusFile.js';
 import type { GitStatusSubProvider, GitWorkingChangesState } from '@gitlens/git/providers/status.js';
 import type { GitCommandPriority, GitErrorHandling } from '@gitlens/git/run.types.js';
-import { raceWithTimeout } from '@gitlens/utils/cancellation.js';
+import { CancellationError, raceWithTimeout } from '@gitlens/utils/cancellation.js';
 import { debug } from '@gitlens/utils/decorators/log.js';
 import { createDisposable } from '@gitlens/utils/disposable.js';
 import { chunkByStringLength } from '@gitlens/utils/iterable.js';
@@ -17,19 +17,23 @@ import { getSettledValue } from '@gitlens/utils/promise.js';
 import { PromiseMap } from '@gitlens/utils/promiseCache.js';
 import { iterateByDelimiter } from '@gitlens/utils/string.js';
 import type { Uri } from '@gitlens/utils/uri.js';
-import { toFsPath } from '@gitlens/utils/uri.js';
+import { getRepositoryKey, toFsPath } from '@gitlens/utils/uri.js';
 import type { CliGitProviderInternal } from '../cliGitProvider.js';
+import { CancelledRunError, RunError } from '../exec/exec.errors.js';
+import { withoutTrace2EventLines } from '../exec/exec.js';
 import type { GitResult } from '../exec/exec.types.js';
 import type { Git } from '../exec/git.js';
 import {
 	defaultExceptionHandler,
 	defaultGitTimeout,
 	gitConfigsStatus,
+	GitError,
 	GitErrors,
 	maxGitCliLength,
 } from '../exec/git.js';
 import { parseGitConflictFiles } from '../parsers/indexParser.js';
 import { parseGitStatus } from '../parsers/statusParser.js';
+import { withUntrackedInSubmodules } from './config.js';
 
 /** Backstop when `advanced.git.timeout` is disabled (0). Independent of the command timeout so disabling it can't
  *  also disable deadlock recovery — mirrors `@gate`'s always-on 5-min force-clear. */
@@ -64,6 +68,15 @@ function getStatusReadKey(options?: { untracked?: 'no' | 'normal' | 'all'; branc
 	return `getStatus:${parts.join(':')}`;
 }
 
+interface StatusStamp {
+	readonly generation: number;
+	readonly closeGeneration: number;
+}
+
+function isSameStatusStamp(a: StatusStamp, b: StatusStamp): boolean {
+	return a.generation === b.generation && a.closeGeneration === b.closeGeneration;
+}
+
 /**
  * Whether `stream` yields anything, stopping at the first chunk. A stream the time limit killed rejects with the same
  * `CancellationError` a timed-out `git.run` (and the backstop above) reject with.
@@ -80,6 +93,71 @@ async function hasOutput(stream: AsyncGenerator<string>): Promise<boolean> {
 	return false;
 }
 
+const trace2SidRegex = /"sid":"([^"]+)"/;
+const trace2ValueRegex = /"value":"(\d+)"/;
+
+// SEE: git 2.56.1 trace2: `refresh/sum_lstat` counts stat misses only after `preload/sum_lstat` (1000+ entries,
+// `core.preloadIndex` on), else every entry; a submodule's status adds its own events under a child `sid`
+function parseIndexStatMisses(stderr: string | undefined): number | undefined {
+	if (!stderr?.includes('"key":"refresh/sum_lstat"')) return undefined;
+
+	let sid: string | undefined;
+	let preloaded = false;
+	for (const line of iterateByDelimiter(stderr, '\n')) {
+		const lineSid = trace2SidRegex.exec(line)?.[1];
+		if (lineSid == null) continue;
+
+		sid ??= lineSid;
+		if (lineSid !== sid) continue;
+
+		if (line.includes('"key":"preload/sum_lstat"')) {
+			preloaded = true;
+		} else if (line.includes('"key":"refresh/sum_lstat"')) {
+			const value = trace2ValueRegex.exec(line)?.[1];
+			return preloaded && value != null ? Number(value) : undefined;
+		}
+	}
+	return undefined;
+}
+
+function withoutTrace2Events(ex: unknown): unknown {
+	if (!(ex instanceof GitError) || !(ex.original instanceof RunError) || ex.original instanceof CancelledRunError) {
+		return ex;
+	}
+
+	const { original } = ex;
+	const stderr = withoutTrace2EventLines(original.stderr);
+	return new GitError(
+		new RunError(
+			{
+				message: original.message,
+				cmd: original.cmd,
+				killed: original.killed,
+				code: original.code,
+				signal: original.signal,
+				syscall: original.syscall,
+			},
+			original.stdout,
+			stderr,
+		),
+	);
+}
+
+function countWorkingTreeChanges(files: readonly GitStatusFile[]): number {
+	let count = 0;
+	for (const file of files) {
+		const status = file.workingTreeStatus;
+		if (
+			status != null &&
+			status !== GitFileWorkingTreeStatus.Untracked &&
+			status !== GitFileWorkingTreeStatus.Ignored
+		) {
+			count++;
+		}
+	}
+	return count;
+}
+
 export class StatusGitSubProvider implements GitStatusSubProvider {
 	constructor(
 		private readonly context: GitServiceContext,
@@ -91,6 +169,7 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 	/** In-flight reads, keyed by `<read>\0<repoPath>\0<generation>`. `PromiseMap` (not a bare Map) so joiners
 	 *  get per-caller cancellation: the shared run aborts only when ALL current callers do. */
 	private readonly _pendingReads = new PromiseMap<string, unknown>();
+	private readonly _settledStatuses = new Map<string, { stamp: StatusStamp; status: GitStatus | undefined }>();
 
 	/**
 	 * Single-flight for point-in-time reads of mutable working-tree state — replaces `@gate`, which dedups on
@@ -155,22 +234,76 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 			force?: boolean;
 			untracked?: 'no' | 'normal' | 'all';
 			branch?: false;
+			reuseGeneration?: boolean;
 		},
 		cancellation?: AbortSignal,
 	): Promise<GitStatus | undefined> {
 		if (repoPath == null) return Promise.resolve(undefined);
 
-		// `-u` already means `-uall`, so an explicit `'all'` shares the default run
+		// SEE: git-status(1), git 2.56.1: a bare `-u` means `-uall`
 		const opts = options?.untracked === 'all' ? { ...options, untracked: undefined } : options;
+		const read = getStatusReadKey(opts);
+		const repoKey = getRepositoryKey(repoPath);
+		const settledKey = `${read}\0${repoKey}`;
+		const reuse = opts?.reuseGeneration === true && !opts.force && this.cache.canReuseStatus(repoKey);
+		if (reuse) {
+			if (cancellation?.aborted) return Promise.reject(new CancellationError());
+
+			const settled = this._settledStatuses.get(settledKey);
+			if (settled != null) {
+				if (isSameStatusStamp(settled.stamp, this.getStatusStamp(repoKey))) {
+					return Promise.resolve(settled.status);
+				}
+
+				this._settledStatuses.delete(settledKey);
+			}
+		} else if (opts?.reuseGeneration) {
+			this._settledStatuses.delete(settledKey);
+		}
 
 		return this.dedupeByStatusGeneration(
-			repoPath,
-			getStatusReadKey(opts),
-			(correlationKey, signal) =>
-				this.getStatusCore(repoPath, { ...opts, correlationKey: correlationKey }, signal),
+			repoKey,
+			read,
+			(correlationKey, signal) => {
+				const stamp = this.getStatusStamp(repoKey);
+				return this.getStatusCore(repoPath, { ...opts, correlationKey: correlationKey }, signal).then(
+					status => ({ stamp: stamp, status: status, aborted: signal?.aborted === true }),
+				);
+			},
 			cancellation,
 			opts?.force,
-		);
+		).then(settled => {
+			if (
+				reuse &&
+				!settled.aborted &&
+				isSameStatusStamp(settled.stamp, this.getStatusStamp(repoKey)) &&
+				this.cache.canReuseStatus(repoKey)
+			) {
+				this._settledStatuses.set(settledKey, { stamp: settled.stamp, status: settled.status });
+			}
+			return settled.status;
+		});
+	}
+
+	private getStatusStamp(repoKey: string): StatusStamp {
+		return {
+			generation: this.cache.getStatusGeneration(repoKey),
+			closeGeneration: this.cache.getCloseGeneration(repoKey),
+		};
+	}
+
+	clearSettledStatuses(repoPath?: string): void {
+		if (repoPath == null) {
+			this._settledStatuses.clear();
+			return;
+		}
+
+		const suffix = `\0${getRepositoryKey(repoPath)}`;
+		for (const key of this._settledStatuses.keys()) {
+			if (key.endsWith(suffix)) {
+				this._settledStatuses.delete(key);
+			}
+		}
 	}
 
 	private async getStatusCore(
@@ -184,28 +317,44 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 		cancellation?: AbortSignal,
 	): Promise<GitStatus | undefined> {
 		const porcelainVersion = (await this.git.supports('git:status:porcelain-v2')) ? 2 : 1;
+		const indexRefresher = this.provider.indexRefresher;
+		const traceIndexRefresh = indexRefresher?.afterWrites === true;
 
-		const result = await this.statusCore(
-			repoPath,
-			porcelainVersion,
-			{
-				similarityThreshold: this.context.config?.commits.similarityThreshold,
-				priority: options?.priority,
-				correlationKey: options?.correlationKey,
-				untracked: options?.untracked,
-				branch: options?.branch,
-				errors: 'throw',
-			},
-			cancellation,
-		);
+		let result: GitResult;
+		try {
+			result = await this.statusCore(
+				repoPath,
+				porcelainVersion,
+				{
+					similarityThreshold: this.context.config?.commits.similarityThreshold,
+					priority: options?.priority,
+					correlationKey: options?.correlationKey,
+					untracked: options?.untracked,
+					branch: options?.branch,
+					errors: 'throw',
+					traceIndexRefresh: traceIndexRefresh,
+				},
+				cancellation,
+			);
+		} catch (ex) {
+			throw traceIndexRefresh ? withoutTrace2Events(ex) : ex;
+		}
 		const status = parseGitStatus(result.stdout, repoPath, porcelainVersion);
 
+		if (traceIndexRefresh) {
+			const misses = parseIndexStatMisses(result.stderr);
+			if (misses != null) {
+				indexRefresher.scheduleAfterStaleRead(
+					repoPath,
+					Math.max(0, misses - countWorkingTreeChanges(status?.files ?? [])),
+				);
+			}
+		}
+
 		if (options?.branch === false) {
-			// Without `--branch` a clean tree prints nothing at all, which the parser reads as no status
 			if (status == null && result.completion.status === 'exited' && result.exitCode === 0) {
 				return new GitStatus(normalizePath(repoPath), '', '', []);
 			}
-			// No branch name either, which `GitStatus` reads as detached, so there is no paused rebase to look up
 			return status;
 		}
 
@@ -321,6 +470,7 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 			untracked?: 'no' | 'normal' | 'all';
 			branch?: false;
 			errors?: GitErrorHandling;
+			traceIndexRefresh?: boolean;
 		},
 		cancellation?: AbortSignal,
 		...pathspecs: string[]
@@ -336,7 +486,7 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 			);
 		}
 
-		// `-z` so a name git would C-quote (`"`, `\`, tab, newline) comes as it is on disk
+		// SEE: git-status(1), git 2.56.1: without `-z`, a path holding `"`, `\`, a tab or a newline comes C-quoted
 		params.push('-z');
 
 		return this.git.run(
@@ -344,7 +494,9 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 				cwd: repoPath,
 				cancellation: cancellation,
 				configs: gitConfigsStatus,
-				env: { GIT_OPTIONAL_LOCKS: '0' },
+				env: options?.traceIndexRefresh
+					? { GIT_OPTIONAL_LOCKS: '0', GIT_TRACE2_EVENT: '1' }
+					: { GIT_OPTIONAL_LOCKS: '0' },
 				correlationKey: options?.correlationKey,
 				...(options?.errors != null ? { errors: options.errors } : undefined),
 				...(options?.priority != null ? { priority: options.priority } : undefined),
@@ -362,6 +514,7 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 			staged?: boolean;
 			unstaged?: boolean;
 			untracked?: boolean;
+			untrackedInSubmodules?: boolean;
 			priority?: GitCommandPriority;
 		},
 		cancellation?: AbortSignal,
@@ -371,19 +524,19 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 		const staged = options?.staged ?? true;
 		const unstaged = options?.unstaged ?? true;
 		const untracked = options?.untracked ?? true;
-		// `priority` is in the key even though it doesn't change the answer: a joiner INHERITS the in-flight run's
-		// scheduling. `GitQueue` refuses to start background work while anything is waiting at normal/interactive,
-		// so letting a foreground caller (the overview's dirty pill, the Worktrees view) join a `background` probe
-		// would strand it for the whole graph load. Splitting the two lanes costs at most one extra spawn; joining
-		// costs unbounded foreground latency.
+		const untrackedInSubmodules = unstaged && (options?.untrackedInSubmodules ?? false);
+		// KEEP: `priority` stays in the key, so a foreground caller never joins (and waits behind) a background probe
 		const priority = options?.priority ?? 'default';
 
 		return this.dedupeByStatusGeneration(
 			repoPath,
-			`hasWorkingChanges:${staged}:${unstaged}:${untracked}:${priority}`,
+			`hasWorkingChanges:${staged}:${unstaged}:${untracked}:${untrackedInSubmodules}:${priority}`,
 			async (correlationKey, signal) => {
 				if (staged || unstaged) {
-					const diffConfigs = await this.git.getDiffReadConfigs();
+					let diffConfigs = await this.git.getDiffReadConfigs();
+					if (untrackedInSubmodules) {
+						diffConfigs = await withUntrackedInSubmodules(this.provider, repoPath, diffConfigs);
+					}
 					const diffQuiet = (revision: string | undefined) =>
 						this.git.run(
 							{
@@ -406,9 +559,7 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 						try {
 							result = await diffQuiet('HEAD');
 						} catch (ex) {
-							// Before the first commit HEAD names nothing; everything staged or modified is a change
-							// against the empty tree. `diff HEAD --` names only HEAD, so its "bad revision" is that case
-							// without re-validating HEAD (a corrupt HEAD then reads as dirty, the safe answer)
+							// KEEP: HEAD isn't re-validated here; a corrupt HEAD reads as dirty, the safe answer
 							if (GitErrors.badRevision.exec(String(ex))?.[1]?.toUpperCase() !== 'HEAD') throw ex;
 
 							result = await diffQuiet(await this.provider.revision.getEmptyTreeSha(repoPath));
@@ -429,10 +580,7 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 					}
 				}
 
-				// Check for untracked files. NOTE: this runs through `git.stream`, which spawns directly
-				// and never enters the queue — so `priority` above doesn't reach it. Only clean worktrees
-				// get this far (a dirty one already returned above), and callers fanning out across many
-				// worktrees are expected to bound their own concurrency.
+				// KEEP: this probe streams outside the git queue, so `priority` never reaches it; fan-out callers bound concurrency
 				if (untracked) {
 					const hasUntracked = await this.hasUntrackedFiles(repoPath, signal);
 					if (hasUntracked) {
@@ -514,12 +662,11 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 	}
 
 	hasConflictingFiles(repoPath: string, cancellation?: AbortSignal): Promise<boolean> {
-		// Route through `dedupeByStatusGeneration` (like every other point-in-time read here) for the join-fence
-		// and the `raceWithTimeout` backstop.
 		return this.dedupeByStatusGeneration(
 			repoPath,
 			'hasConflictingFiles',
 			async (_correlationKey, signal) => {
+				const sparse = (await this.git.supports('git:ls-files:sparse')) ? ['--sparse'] : [];
 				return hasOutput(
 					this.git.stream(
 						{
@@ -528,6 +675,7 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 							timeout: this.git.options.gitTimeout ?? defaultGitTimeout,
 						},
 						'ls-files',
+						...sparse,
 						'--unmerged',
 					),
 				);
@@ -544,9 +692,11 @@ export class StatusGitSubProvider implements GitStatusSubProvider {
 			repoPath,
 			'getConflictingFiles',
 			async (correlationKey, signal) => {
+				const sparse = (await this.git.supports('git:ls-files:sparse')) ? ['--sparse'] : [];
 				const result = await this.git.run(
 					{ cwd: repoPath, cancellation: signal, errors: 'throw', correlationKey: correlationKey },
 					'ls-files',
+					...sparse,
 					'-z',
 					'--unmerged',
 				);

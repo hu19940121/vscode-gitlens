@@ -22,6 +22,8 @@ export interface GitStatusSubProvider {
 			untracked?: 'no' | 'normal' | 'all';
 			/** `false` omits `--branch`, computing no upstream ahead/behind; the result's `branch`, `sha`, `upstream` and `detached` are then not read and mean nothing */
 			branch?: false;
+			/** Answers from a read with the same options, also made with it, that settled in the current status generation, without running git; ignored with `force`. Reuses only while the checkout's working tree and git dir are watched (the cache's status reuse gate, which `createCliGitService` sets); otherwise it reads */
+			reuseGeneration?: boolean;
 		},
 		cancellation?: AbortSignal,
 	): Promise<GitStatus | undefined>;
@@ -45,6 +47,11 @@ export interface GitStatusSubProvider {
 			staged?: boolean;
 			unstaged?: boolean;
 			untracked?: boolean;
+			/**
+			 * Counts a submodule whose only change is untracked files as an unstaged change, as `git status` does; a
+			 * `diff.ignoreSubmodules` the user set decides instead. Off by default, matching `git diff`
+			 */
+			untrackedInSubmodules?: boolean;
 			priority?: GitCommandPriority;
 		},
 		cancellation?: AbortSignal,
