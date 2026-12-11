@@ -2,9 +2,21 @@ import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import type { WriteStream } from 'node:fs';
 import { createWriteStream, existsSync } from 'node:fs';
-import { access, chmod, constants, copyFile, mkdir, mkdtemp, readdir, rename, rm, writeFile } from 'node:fs/promises';
+import {
+	access,
+	chmod,
+	constants,
+	copyFile,
+	mkdir,
+	mkdtemp,
+	readdir,
+	readFile,
+	rename,
+	rm,
+	writeFile,
+} from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { arch, env, platform } from 'node:process';
 import { setTimeout as delay } from 'node:timers/promises';
 import { CancelledRunError, run, RunError } from '@gitlens/utils/env/node/exec.js';
@@ -31,6 +43,7 @@ import {
 	parseKeplerManifest,
 	parseKeplerVersion,
 	resolveKeplerReleaseFromManifest,
+	setKeplerSchemeHandlerInMimeApps,
 } from '../../../plus/kepler/keplerRelease.js';
 import type { KeplerChannel } from '../../../plus/kepler/keplerService.js';
 
@@ -64,10 +77,15 @@ export async function findKeplerRegistryInstallLocation(channel: KeplerChannel):
 	if (platform !== 'win32' || channel !== 'production') return undefined;
 
 	try {
-		const output = await run('reg.exe', ['query', keplerWindowsRegistryKey, '/v', 'InstallLocation'], 'utf8', {
-			quiet: true,
-			timeout: 10_000,
-		});
+		const output = await run(
+			getWindowsSystemToolPath('reg.exe'),
+			['query', keplerWindowsRegistryKey, '/v', 'InstallLocation'],
+			'utf8',
+			{
+				quiet: true,
+				timeout: 10_000,
+			},
+		);
 		const location = parseKeplerInstallLocation(output);
 		return location != null && existsSync(location) ? location : undefined;
 	} catch {
@@ -207,7 +225,7 @@ export async function installKepler(
 			case 'windows-setup':
 				return await installWindowsSetup(file);
 			case 'linux-appimage':
-				return { location: await installLinuxAppImage(file, options) };
+				return await installLinuxAppImage(file, options);
 		}
 	} catch (ex) {
 		if (ex instanceof KeplerInstallError) throw ex;
@@ -412,13 +430,22 @@ function parseContentRange(value: string | null): { start: number; total: number
 	return { start: Number(match[1]), total: match[2] === '*' ? undefined : Number(match[2]) };
 }
 
+export function getWindowsSystemToolPath(...relativePath: string[]): string {
+	const root = env.SystemRoot;
+	if (root) {
+		const path = join(root, 'System32', ...relativePath);
+		if (existsSync(path)) return path;
+	}
+	return relativePath.at(-1)!;
+}
+
 /** Windows publishes no SHA-512, so the setup's Authenticode signature is checked instead. */
 async function verifyAuthenticode(file: string, signal: AbortSignal | undefined): Promise<void> {
 	let status: string;
 	try {
 		// The path goes through the environment, not the command line, so it needs no quoting
 		const output = await run(
-			'powershell.exe',
+			getWindowsSystemToolPath('WindowsPowerShell', 'v1.0', 'powershell.exe'),
 			[
 				'-NoProfile',
 				'-NonInteractive',
@@ -550,7 +577,7 @@ function getWindowsExecutablePath(installFolder: string): string {
 async function getWindowsInstalledVersion(installFolder: string): Promise<string | undefined> {
 	try {
 		const output = await run(
-			'powershell.exe',
+			getWindowsSystemToolPath('WindowsPowerShell', 'v1.0', 'powershell.exe'),
 			[
 				'-NoProfile',
 				'-NonInteractive',
@@ -581,10 +608,11 @@ async function registerWindowsProtocol(installFolder: string): Promise<void> {
 		if (!existsSync(exe)) throw new Error(`${exe} not found`);
 
 		const options = { quiet: true, timeout: 10_000 };
-		await run('reg.exe', ['add', keplerWindowsProtocolKey, '/ve', '/d', 'URL:kepler', '/f'], 'utf8', options);
-		await run('reg.exe', ['add', keplerWindowsProtocolKey, '/v', 'URL Protocol', '/d', '', '/f'], 'utf8', options);
+		const reg = getWindowsSystemToolPath('reg.exe');
+		await run(reg, ['add', keplerWindowsProtocolKey, '/ve', '/d', 'URL:kepler', '/f'], 'utf8', options);
+		await run(reg, ['add', keplerWindowsProtocolKey, '/v', 'URL Protocol', '/d', '', '/f'], 'utf8', options);
 		await run(
-			'reg.exe',
+			reg,
 			[
 				'add',
 				`${keplerWindowsProtocolKey}\\shell\\open\\command`,
@@ -602,17 +630,13 @@ async function registerWindowsProtocol(installFolder: string): Promise<void> {
 	}
 }
 
-/**
- * Copies the AppImage into `~/.local/share/kepler/` and registers it as the `kepler://` handler. The
- * AppImage lands under a temporary name and replaces any existing one only once registered, so a
- * failed attempt leaves the previous install untouched and removes only what it created.
- */
-async function installLinuxAppImage(file: string, options?: KeplerInstallOptions): Promise<string> {
+async function installLinuxAppImage(file: string, options?: KeplerInstallOptions): Promise<KeplerInstallResult> {
 	const home = homedir();
 	const target = getKeplerAppImagePath(home);
 	const staged = `${target}.download`;
 	const desktopEntry = getKeplerDesktopEntryPath(home);
 	const desktopEntryExisted = existsSync(desktopEntry);
+	let registerError: unknown;
 	try {
 		await mkdir(dirname(target), { recursive: true });
 		await copyFile(file, staged);
@@ -624,10 +648,11 @@ async function installLinuxAppImage(file: string, options?: KeplerInstallOptions
 		try {
 			await mkdir(dirname(desktopEntry), { recursive: true });
 			await writeFile(desktopEntry, createKeplerDesktopEntry(target), 'utf8');
-			await run('xdg-mime', ['default', 'kepler.desktop', 'x-scheme-handler/kepler'], 'utf8');
 		} catch (ex) {
-			throw new KeplerInstallError('register', 'Unable to register kepler:// links', { cause: ex });
+			throw new KeplerInstallError('register', 'Unable to write the Kepler desktop entry', { cause: ex });
 		}
+
+		registerError = await setLinuxSchemeHandler();
 
 		await rename(staged, target);
 	} catch (ex) {
@@ -643,5 +668,46 @@ async function installLinuxAppImage(file: string, options?: KeplerInstallOptions
 		await run('update-desktop-database', [dirname(desktopEntry)], 'utf8', { quiet: true });
 	} catch {}
 
-	return target;
+	if (registerError == null) return { location: target };
+
+	Logger.warn('Unable to set Kepler as the kepler:// handler', registerError);
+	return { location: target, linksMayNotOpen: true, registerCode: getKeplerInstallFailureCode(registerError) };
+}
+
+async function setLinuxSchemeHandler(): Promise<unknown> {
+	try {
+		await run('xdg-mime', ['default', 'kepler.desktop', 'x-scheme-handler/kepler'], 'utf8', {
+			quiet: true,
+			timeout: 10_000,
+		});
+		return undefined;
+	} catch (ex) {
+		if (!(ex instanceof RunError) || ex.code !== 'ENOENT') return ex;
+
+		try {
+			await setSchemeHandlerInMimeApps();
+		} catch (fallbackEx) {
+			Logger.warn('Unable to set the kepler:// handler in mimeapps.list', fallbackEx);
+		}
+		return ex;
+	}
+}
+
+async function setSchemeHandlerInMimeApps(): Promise<void> {
+	const configHome = env.XDG_CONFIG_HOME;
+	const mimeApps = join(
+		configHome && isAbsolute(configHome) ? configHome : join(homedir(), '.config'),
+		'mimeapps.list',
+	);
+	await mkdir(dirname(mimeApps), { recursive: true });
+
+	let text = '';
+	try {
+		text = await readFile(mimeApps, 'utf8');
+	} catch (ex) {
+		if ((ex as NodeJS.ErrnoException).code !== 'ENOENT') throw ex;
+	}
+
+	// KEEP: write in place — a rename would replace a symlinked file and reset its mode
+	await writeFile(mimeApps, setKeplerSchemeHandlerInMimeApps(text), 'utf8');
 }

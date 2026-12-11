@@ -9375,11 +9375,6 @@
 				"category": "%command.category%"
 			},
 			{
-				"command": "gitlens.openPatch",
-				"title": "%command.gitlens.openPatch.title%",
-				"category": "%command.category%"
-			},
-			{
 				"command": "gitlens.openPullRequest:graph",
 				"title": "%command.gitlens.openPullRequest:graph.title%",
 				"icon": "$(git-pull-request)"
@@ -15654,10 +15649,6 @@
 					"when": "gitlens:enabled"
 				},
 				{
-					"command": "gitlens.openPatch",
-					"when": "false && gitlens:enabled"
-				},
-				{
 					"command": "gitlens.openPullRequest:graph",
 					"when": "false"
 				},
@@ -19056,10 +19047,6 @@
 					"command": "gitlens.rebase.disableEditor:editor/title",
 					"when": "resourceFilename == git-rebase-todo && (activeCustomEditorId == gitlens.rebase || gitlens:rebase:editor:enabled)",
 					"group": "9_gitlens@2"
-				},
-				{
-					"command": "gitlens.openPatch",
-					"when": "false && editorLangId == diff"
 				}
 			],
 			"editor/title/context": [

@@ -75,7 +75,7 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Fixes GitLens using a removed repository's or worktree's Git data for a new repository later created at the same path, when the removal happened while GitLens was still looking that path up
 - Fixes the _Repositories_ view's _Stashes_, _Remotes_ and _Tags_ sections not updating until a manual refresh, such as after dropping a stash ([#4829](https://github.com/gitkraken/vscode-gitlens/issues/4829))
 - Fixes _Add Remote_ rejecting local-folder URLs such as `file://`, absolute paths, Windows drive paths and UNC shares ([#4117](https://github.com/gitkraken/vscode-gitlens/issues/4117))
-- Fixes _Force Create Tag_ not passing `--force` to Git, so it failed like a normal create when the tag already existed ([#4256](https://github.com/gitkraken/vscode-gitlens/issues/4256))
+- Fixes _Force Create Tag_ being unusable: _Create Tag_ rejected an existing tag name before the confirmation, and _Force Create Tag_ didn't pass `--force` to Git &mdash; an existing name now continues to the confirmation, which offers only _Force Create Tag_ to move the tag ([#4256](https://github.com/gitkraken/vscode-gitlens/issues/4256))
 - Fixes the _Commit Graph_'s lane fold tooltips and screen reader labels saying "1 commits" for a lane with one commit ([#6572](https://github.com/gitkraken/vscode-gitlens/issues/6572))
 - Fixes GitLens not recognizing SSH remotes written as `host:path` without a user, such as an SSH host alias `myalias:org/repo.git` &mdash; they now get the same remote features and remote setup as `git@host:path`, and _Add Remote_ accepts them ([#6564](https://github.com/gitkraken/vscode-gitlens/issues/6564))
 - Fixes the _Commit Graph_ overview bar sometimes never marking a worktree's unpublished branch as unpushed for the rest of the session ([#6569](https://github.com/gitkraken/vscode-gitlens/issues/6569))
@@ -86,6 +86,13 @@ The format is based on [Keep a Changelog](http://keepachangelog.com/) and this p
 - Fixes GitLens downloading the GitKraken CLI again on every startup when it can't read the CLI's version output &mdash; GitLens now also reads a single version, as upcoming CLI releases report, instead of requiring separate core and installer versions ([#6103](https://github.com/gitkraken/vscode-gitlens/issues/6103))
 - Fixes _Install Kepler_ failing when the connection drops or stalls during the download &mdash; the download now picks up where it stopped, and on Windows checking the setup's signature has more time and stops at once when you cancel
 - Fixes _Install Kepler_ reporting an interrupted download and offering to download Kepler in a browser when the disk is full &mdash; it now says there is not enough disk space and how much the download needs
+- Fixes _Install Kepler_ on Linux removing the Kepler it just installed when `xdg-mime` is missing or fails &mdash; GitLens now sets the `kepler://` handler in `mimeapps.list` itself when `xdg-mime` is missing, keeps the install either way, and warns when `kepler://` links may not open
+- Fixes _Install Kepler_ failing on Windows when PowerShell is not on `PATH` &mdash; GitLens now starts PowerShell and `reg.exe` from the Windows system folder
+- Fixes comparisons in the _Search & Compare_ view not following `HEAD` or a branch after a commit or checkout &mdash; comparisons now update on their own, and a revision typed into the comparison pickers (e.g. `HEAD` or `HEAD~1`) is kept as typed instead of being pinned to the commit it pointed to ([#6583](https://github.com/gitkraken/vscode-gitlens/issues/6583), [#1795](https://github.com/gitkraken/vscode-gitlens/issues/1795))
+
+### Removed
+
+- Removes the hidden, unfinished `gitlens.openPatch` command, which only opened an empty _Patch_ view ([#6241](https://github.com/gitkraken/vscode-gitlens/issues/6241))
 
 ## [19.7.0] - 2026-11-24
 
