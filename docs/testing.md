@@ -148,14 +148,15 @@ Production bundle bytes are independently enforced against `scripts/performance/
 (`pnpm run benchmark:graph:bundle:check`). **CI runs this after `bundle:stats`; `pnpm run build` and
 `pnpm run check` do not**, so a branch that is locally clean can still fail CI here. Run
 `pnpm run benchmark:graph:bundle` (bundles, then checks) before pushing any change under
-`src/webviews/apps/` or `packages/components`. Three metrics carry a standing growth allowance above their
+`src/webviews/apps/` or `packages/components`. Four metrics carry a standing growth allowance above their
 pinned baseline rather than a zero-growth ceiling: the `entrypoint` total gets 12 KiB for host-neutral
 extension seams, `shared.js` gets 4 KiB so unrelated shared-code changes don't trip the graph check,
-and `graph.css` carries a one-off allowance documented in the baseline's `budgetRationale`. When a
-bundle byte budget rejects an expected, reviewed growth, re-pin the baseline with
+`shared.css` (the design tokens every webview links) gets 1 KiB, and `graph.css` carries a one-off
+allowance documented in the baseline's `budgetRationale`. When a bundle byte budget rejects an
+expected, reviewed growth, re-pin the baseline with
 `pnpm run benchmark:graph:bundle:update`, which rebuilds the production webviews bundle, re-measures,
 and rewrites `baselineBytes`, `maximumBytes` (deriving each metric's new maximum as baseline + its
-current allowance, so all three survive the update), and `sourceCommit` (from the local `main` ref) in
+current allowance, so all four survive the update), and `sourceCommit` (from the local `main` ref) in
 place. It does not touch `budgetRationale`: rewrite that by hand to say what grew, by how much, and why it
 is feature code rather than a new dependency or a chunk move. Local and CI byte counts differ by a few
 bytes of platform noise, well inside the allowances. Commit the resulting baseline file alongside the
@@ -235,6 +236,8 @@ git checkout -- package.json README.md
 | `GK_E2E_ACCESS_TOKEN_COOKIE_NAME`                                   | overrides the session cookie's name (default: the backend's own, e.g. `stagingAccessToken`)                                                            |
 | `GK_E2E_GITHUB_TOKEN`                                               | read-only token for a private GitHub test repository (secret; see below)                                                                               |
 | `GK_E2E_GITLAB_TOKEN`                                               | read-only deploy token for the private GitLab test project (secret; see below)                                                                         |
+| `GK_E2E_BITBUCKET_TOKEN`                                            | read-only repository access token for the private Bitbucket test repository (secret; see below)                                                        |
+| `GK_E2E_AZURE_DEVOPS_TOKEN`                                         | PAT for the private Azure DevOps test repository: Code (Read), its organization only (secret; see below)                                               |
 
 The MCP Start Work / Start Review spec (`mcpGitlensWritePathSignedIn.test.ts`) also needs `E2E_GITHUB_REPO_URL`,
 `E2E_GITHUB_ISSUE_URL` and `E2E_GITHUB_PR_URL`: the GitHub test repository, an open issue that belongs to the GitHub
@@ -259,6 +262,26 @@ project deploy token with `read_repository` only, created with the user name `gl
 the way it carries the GitHub token. Only the GitLab integration has to be connected. Before Start Work the spec waits
 until GitLens has recorded the clone's location (#6553), for up to 60 seconds. Like the other signed-in spec files, it
 costs one more sign-in per run.
+
+The test repository access spec (`testRepositoryAccessSignedIn.test.ts`) checks `GK_E2E_BITBUCKET_TOKEN` against
+`E2E_BITBUCKET_REPO_URL` and `GK_E2E_AZURE_DEVOPS_TOKEN` against `E2E_AZURE_DEVOPS_REPO_URL` (canonical repository
+URLs, without a trailing slash or a user name): each token has to clone and fetch its repository the way the signed-in
+MCP specs do. It needs no issue or PR, starts no editor and signs in to nothing, so after replacing either secret it
+is the first result to read. A failure names the variable or secret to check and the cause: not set, a credential in
+the URL, not authenticated (401), refused (403), not found (404), host unreachable, an empty repository, or one that is
+readable without a token. A 401 or 403 can also mean that the URL points to another or renamed repository.
+
+The Bitbucket and Azure DevOps pull request spec (`mcpGitlensStartReviewSignedIn.test.ts`) checks `gitlens_start_review`
+and `gitlens_launchpad` on each host, on a clone made with the same URL and token. It needs no other variable: the test
+repository itself carries the rest by convention, an open pull request (#1 on Bitbucket, !136 on Azure DevOps, whose
+numbers run across the organization) from its own branch `e2e/start-review-fixture`. If a pull request has to be
+recreated, update its number in the spec. The review worktree is checked against the tip of that branch, because neither
+host publishes a ref for a pull request's own head. For the Launchpad case, the host account connected to the test
+account must be the pull request's author; on Azure DevOps it can be a reviewer instead. A host whose repository URL or
+token is not set is skipped, or fails under `E2E_REQUIRE_SIGNIN` before the editor starts and signs in. A failed
+Launchpad case prints no GitLens log lines: Launchpad reads the whole account, and they could name its other projects.
+Each host needs only its own integration connected, and costs one more sign-in per run. The account needs no Pro plan:
+the sign-in simulates one if Settings locks the integration.
 
 The signed-in Start Work spec (`startWorkSignedIn.test.ts`) walks the wizard a person runs from the command palette on
 the same clone and issue, so it needs `E2E_GITHUB_REPO_URL` and `E2E_GITHUB_ISSUE_URL` (and the token for a private
@@ -327,18 +350,21 @@ In CI, `@signed-in` specs run only in the `e2e-signed-in` job of `ci.yml`; the r
 - takes its secrets from the `e2e-staging` Environment, whose deployments are limited to `main`:
   `GK_E2E_ACCESS_TOKEN_COOKIE` (the staging test account's `stagingAccessToken`), a Cloudflare Access service token
   (`GK_E2E_CF_ACCESS_CLIENT_ID` / `GK_E2E_CF_ACCESS_CLIENT_SECRET`), `GK_E2E_GITHUB_TOKEN`, read-only on the
-  private test-data repository, and `GK_E2E_GITLAB_TOKEN`, a deploy token read-only on the private GitLab test
-  project. Repository secrets would reach any workflow run from a branch of this repository (forks and their pull
-  requests get none) — a branch that edits `ci.yml` could read them whatever the job's `if` says — while
+  private test-data repository, `GK_E2E_GITLAB_TOKEN`, a deploy token read-only on the private GitLab test
+  project, and `GK_E2E_BITBUCKET_TOKEN` and `GK_E2E_AZURE_DEVOPS_TOKEN`, read-only on the private Bitbucket and Azure
+  DevOps test repositories. Repository secrets would reach any workflow run from a branch of this repository (forks
+  and their pull requests get none) — a branch that edits `ci.yml` could read them whatever the job's `if` says — while
   an Environment's secrets reach only a job that deploys to it, from a run whose ref is `main`. That
   makes the guarantee "only workflow code reviewed into `main`": runs triggered by `schedule`, `issue_comment`,
   `workflow_run` or `pull_request_target` carry `main` as their ref too, so never reference `e2e-staging` from a job
   that runs pull-request code. Don't add the secrets back at repository level. Keep the values narrow and
-  replaceable all the same — the session ends when the test account signs out of the staging site, the GitHub token
-  and the GitLab deploy token are each scoped to one repository, and the service token can be reissued;
-- reads `E2E_REQUIRED_INTEGRATIONS`, the `E2E_GITHUB_*` URLs and `E2E_GITLAB_REPO_URL` from repository variables; a
-  missing cookie, GitHub URL or GitLab URL fails the run instead of skipping it (`E2E_REQUIRE_SIGNIN`), while an unset
-  `E2E_REQUIRED_INTEGRATIONS` falls back to its default list;
+  replaceable all the same — the session ends when the test account signs out of the staging site, the GitHub token,
+  the GitLab deploy token and the Bitbucket access token are each scoped to one repository, the Azure DevOps PAT to one
+  organization, and the service token can be reissued;
+- reads `E2E_REQUIRED_INTEGRATIONS`, the `E2E_GITHUB_*` URLs and `E2E_GITLAB_REPO_URL` from repository variables, and
+  `E2E_BITBUCKET_REPO_URL` and `E2E_AZURE_DEVOPS_REPO_URL` from the Environment's; a missing cookie, GitHub or GitLab
+  URL, or Bitbucket or Azure DevOps URL or token fails the run instead of skipping it (`E2E_REQUIRE_SIGNIN`), while an
+  unset `E2E_REQUIRED_INTEGRATIONS` falls back to its default list;
 - runs with `--retries=0` whatever the config's CI default — a retry starts a new worker, and every worker sign-in
   mints a token the backend never expires;
 - builds a pre-release bundle (so GitLens honors `gitkraken.env`) and signs in to staging;
@@ -406,6 +432,16 @@ With `CI` set, a functional run writes an HTML report, `results.json` and `junit
 Each regular E2E job uploads the reports as `playwright-report-<editor>` and the summary as `e2e-summary-<editor>`, for 14 days. The signed-in job uploads only `e2e-summary-signed-in`, after the secret scan.
 
 To summarize a local run the same way, set `CI=1` (`$env:CI = '1'` in PowerShell), run `pnpm run test:e2e …`, then `node scripts/e2eSummary.mjs out/e2e-report/results.json`.
+
+### Editor downloads and the bundle under test in CI
+
+Every E2E leg downloads its editor from the vendor's update server, so each leg caches the build it downloaded (`actions/cache`, key `e2e-editor-<editor>-<runner OS>-<runner arch>-<build>`: the version for VS Code, a hash of the archive URL for a fork). The leg first asks the update server for the latest build; when that fails, or the download does, it falls back to the newest cached build of that editor and says so in a warning and in the step summary ("… from the CI cache: …"). The leg fails only when it can neither resolve and download the latest build nor find a cached one. A dispatch on a branch reads its own cache and `main`'s, and writes only its own.
+
+- **VS Code**: `scripts/e2eProvisionVSCode.mjs` downloads the build into `.vscode-test` and sets `VSCODE_VERSION` to the exact version for the rest of the job, so the harness, every worker and the graph benchmark run that one build and never ask the update server again.
+- **Forks**: the archive is kept in `~/.cache/gl-e2e-editors/<editor>/` with the URL it came from. A new download replaces it only after it extracts and holds the editor's executable; otherwise the leg falls back to the cached archive. A stalled archive download gives up within minutes (`curl` connect, low-speed and total time limits), so the fallback still runs. A fork-only run (`--project=<fork>`) does not download VS Code in the global setup.
+- **Signed-in job**: it holds secrets, so it trusts the cache only as a fallback. It always downloads VS Code first (`@vscode/test-electron` checks the download against the server's SHA-256) and restores the cache only when that download fails. It then runs the newest cached build without downloading again (`--from-cache`), with the same warning and summary note as the other legs, and it never saves to the cache.
+
+The editor loads GitLens from the checkout (`--extensionDevelopmentPath`), which runs `dist/` as built by `pnpm run bundle:e2e`; no VSIX is involved. Right after that build, CI writes `out/e2e-build.json` with `node scripts/e2eBuildStamp.mjs write`: the commit, the `package.json` version, the run, and a SHA-256 digest of every file in `dist/`. The step summary on the run page shows it as one line ("Bundle under test: GitLens <version> @ <commit>, dist/ <n> files, sha256 <digest>"). With `GL_E2E_BUILD_STAMP` set to that file, the global setup checks it before any test and fails the run, naming each difference, if the stamp comes from another run, `HEAD` or the version moved since the build, or `dist/` changed. Separately, every worker checks that the GitLens the editor activated is the one in this checkout, so an installed or built-in GitLens can't stand in for the build under test. A local run without `GL_E2E_BUILD_STAMP` skips the stamp check; to use it, run `node scripts/e2eBuildStamp.mjs write` after `pnpm run bundle:e2e` and set `GL_E2E_BUILD_STAMP` to `out/e2e-build.json`.
 
 ## Before Running Tests
 
