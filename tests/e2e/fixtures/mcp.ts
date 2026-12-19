@@ -1,9 +1,10 @@
 import * as process from 'node:process';
 import { expect } from '@playwright/test';
 import type { VSCodeInstance } from '../baseTest.js';
-import { test as base, createTmpDir, GitFixture, MaxTimeout } from '../baseTest.js';
+import { test as base, createTmpDir, GitFixture } from '../baseTest.js';
 import type { McpMessage, McpReadiness } from '../helpers/mcpHelper.js';
 import { findGkCliFromArgs, McpClient, waitForMcpReady } from '../helpers/mcpHelper.js';
+import { MaxTimeout } from '../timeouts.js';
 import { worktreeBranches } from './testRepository.js';
 
 export type {
@@ -111,6 +112,9 @@ export const worktreesViewSettings = { 'gitlens.views.worktrees.branches.layout'
 // KEEP: before the call — a view first loaded after it lists the worktree regardless
 export async function openWorktreesView(vscode: VSCodeInstance, repo: string): Promise<void> {
 	await vscode.gitlens.showWorktreesView();
+	await expect(vscode.gitlens.gitlensViewTreeView, 'the Worktrees view renders').toBeVisible({
+		timeout: MaxTimeout * 3,
+	});
 	// KEEP: the tree renders only the rows that fit, and the GitLens pane shares Source Control with other panes
 	await vscode.gitlens.collapseOtherSideBarPanes();
 	await expect
