@@ -395,13 +395,9 @@ export class StashGitSubProvider implements GitStashSubProvider {
 			),
 		);
 
-		const pathspecs = paths.map(p => `./${splitPath(p, repoPath)[0]}`);
+		const pathspecs = paths.map(p => `:(literal)${splitPath(p, repoPath)[0]}`);
 
-		let stdin = await this.git.supports('git:stash:push:stdin');
-		if (stdin && options?.onlyStaged && paths.length) {
-			// Since Git doesn't support --staged with --pathspec-from-file try to pass them in directly
-			stdin = false;
-		}
+		const stdin = await this.git.supports('git:stash:push:stdin');
 
 		// If we don't support stdin, then error out if we are over the maximum allowed git cli length
 		if (!stdin && countStringLength(pathspecs) > maxGitCliLength) {
@@ -415,16 +411,62 @@ export class StashGitSubProvider implements GitStashSubProvider {
 			);
 		}
 
-		await this.stashPushCore(
-			repoPath,
-			message,
-			{
-				...options,
-				pathspecs: pathspecs,
-				stdin: stdin,
-			},
-			runOptions,
-		);
+		await this.stashSelectedPaths(repoPath, message, pathspecs, { ...options, stdin: stdin }, runOptions);
+	}
+
+	// SEE: a pathspec `git stash push` records the whole index (`do_create_stash` in git's builtin/stash.c), and
+	// `--staged` ignores pathspecs (`stash_staged`), so stash from an index holding only the selected paths
+	private async stashSelectedPaths(
+		repoPath: string,
+		message: string | undefined,
+		pathspecs: string[],
+		options: { includeUntracked?: boolean; keepIndex?: boolean; onlyStaged?: boolean; stdin: boolean },
+		runOptions?: GitOperationRunOptions,
+	): Promise<void> {
+		const indexTree = (await this.git.run({ cwd: repoPath }, 'write-tree')).stdout.trim();
+
+		const stdin = options.stdin ? pathspecs.join('\0') : undefined;
+		const pathspecArgs =
+			stdin != null ? ['--pathspec-from-file=-', '--pathspec-file-nul', '--'] : ['--', ...pathspecs];
+
+		const keepIndex = !options.onlyStaged && options.keepIndex && !options.includeUntracked;
+
+		{
+			// KEEP: start from a copy of the real index, not `ls-tree HEAD`, so stash's index refresh reuses its stat data
+			await using index = await this.provider.staging.createTemporaryIndex(repoPath, 'current');
+			await this.git.run({ cwd: repoPath, env: index.env }, 'reset', '-q', 'HEAD', '--', ':/');
+			await this.git.run(
+				{ cwd: repoPath, env: index.env, stdin: stdin },
+				'reset',
+				'-q',
+				indexTree,
+				...pathspecArgs,
+			);
+			await this.stashPushCore(
+				repoPath,
+				message,
+				options.onlyStaged
+					? { onlyStaged: true }
+					: {
+							includeUntracked: options.includeUntracked,
+							keepIndex: keepIndex,
+							pathspecs: pathspecs,
+							stdin: options.stdin,
+						},
+				{ ...runOptions, env: { ...runOptions?.env, ...index.env } },
+			);
+		}
+
+		if (keepIndex) return;
+
+		try {
+			await refreshIndexAfter(this.indexRefresher, repoPath, () =>
+				this.git.run({ cwd: repoPath, ...runOptions, stdin: stdin }, 'reset', '-q', ...pathspecArgs),
+			);
+		} finally {
+			this.context.hooks?.cache?.onReset?.(repoPath, 'status', 'diff', 'tracking');
+			this.context.hooks?.repository?.onChanged?.(repoPath, ['index']);
+		}
 	}
 
 	private async stashPushCore(
