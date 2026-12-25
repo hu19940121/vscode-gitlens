@@ -166,7 +166,7 @@ for those. Build first (`pnpm run bundle`, or at least the webworker extension p
 webviews). The first run downloads VS Code for the Web into `.vscode-test-web`. Chromium comes from
 `pnpm exec playwright install chromium-headless-shell`. Each run writes `out/web-smoke/`: `summary.txt`,
 `summary.json`, `console.log` (extension host and browser console), plus `failure.png` when it fails. CI runs it only
-with the manually dispatched E2E run (`e2e-web` job), not on PRs, and uploads that folder when the job fails. When a
+with a dispatched or nightly E2E run (`e2e-web` job), not on PRs, and uploads that folder when the job fails. When a
 change removes web commands, lower `minRegisteredCommands` in the test.
 
 ### Graph bundle budget
@@ -381,8 +381,9 @@ Two side effects to know about:
 In CI, `@signed-in` specs run only in the `e2e-signed-in` job of `ci.yml`; the regular e2e legs run with
 `--grep-invert @signed-in` and hold no credentials. The job:
 
-- starts only on a manual dispatch from `main`, and only once the repository variable `E2E_SIGNED_IN` is `true` (a
-  repository variable, not an Environment one: the job's `if` is evaluated before the Environment is attached);
+- starts only on `main`, on a manual dispatch or in the [nightly run](#nightly-e2e-run), and only once the repository
+  variable `E2E_SIGNED_IN` is `true` (a repository variable, not an Environment one: the job's `if` is evaluated before
+  the Environment is attached);
 - takes its secrets from the `e2e-staging` Environment, whose deployments are limited to `main`:
   `GK_E2E_ACCESS_TOKEN_COOKIE` (the staging test account's `stagingAccessToken`), a Cloudflare Access service token
   (`GK_E2E_CF_ACCESS_CLIENT_ID` / `GK_E2E_CF_ACCESS_CLIENT_SECRET`), `GK_E2E_GITHUB_TOKEN`, read-only on the
@@ -471,6 +472,15 @@ Each regular E2E job uploads the reports as `playwright-report-<editor>` and the
 
 To summarize a local run the same way, set `CI=1` (`$env:CI = '1'` in PowerShell), run `pnpm run test:e2e …`, then `node scripts/e2eSummary.mjs out/e2e-report/results.json`.
 
+### Nightly E2E run
+
+`ci.yml` also starts every day at 01:37 UTC on the latest `main` commit, and GitHub can start it late. The run is named "Nightly E2E" in the Actions list. It runs three of the E2E jobs of a manual dispatch from `main`: VS Code, the web smoke test and, while `E2E_SIGNED_IN` is `true`, the signed-in job. Windsurf and Positron run only on a manual dispatch. Every job runs on Linux (`ubuntu-latest`), so neither the nightly nor a dispatch covers Windows or macOS. The `@cli-insiders` specs stay off, and the build, unit and integration jobs are skipped, because the push to `main` already ran them on that commit. A commit that was tested the night before is tested again: a result that changes on the same commit points to a flaky test, a new editor build or an outside service.
+
+- **Turn it on or off**: the repository variable `E2E_NIGHTLY`. Only `true` (any letter case) turns the nightly on; with any other value, or none, every job is skipped (the run still shows in the list, as skipped). To keep the nightly but stop its sign-ins, unset `E2E_SIGNED_IN`, which also turns the signed-in job off for manual dispatches.
+- **Who reads it**: QA, every working morning: the failed and flaky tests in the run's summaries. GitHub itself notifies only the user who last changed the cron line or, once a disabled workflow is enabled again, the user who enabled it.
+- **Overlap**: a manual dispatch and the nightly can run side by side; only their signed-in jobs wait for each other. GitHub keeps one waiting job per group, so a third signed-in job cancels the one that waits.
+- **If it stops**: GitHub disables scheduled workflows in a public repository after 60 days without repository activity. Enable the CI workflow again from the Actions tab.
+
 ### Editor downloads and the bundle under test in CI
 
 Every E2E leg downloads its editor from the vendor's update server, so each leg caches the build it downloaded (`actions/cache`, key `e2e-editor-<editor>-<runner OS>-<runner arch>-<build>`: the version for VS Code, a hash of the archive URL for a fork). The leg first asks the update server for the latest build; when that fails, or the download does, it falls back to the newest cached build of that editor and says so in a warning and in the step summary ("… from the CI cache: …"). The leg fails only when it can neither resolve and download the latest build nor find a cached one. A dispatch on a branch reads its own cache and `main`'s, and writes only its own.
@@ -480,6 +490,18 @@ Every E2E leg downloads its editor from the vendor's update server, so each leg 
 - **Signed-in job**: it holds secrets, so it trusts the cache only as a fallback. It always downloads VS Code first (`@vscode/test-electron` checks the download against the server's SHA-256) and restores the cache only when that download fails. It then runs the newest cached build without downloading again (`--from-cache`), with the same warning and summary note as the other legs, and it never saves to the cache.
 
 The editor loads GitLens from the checkout (`--extensionDevelopmentPath`), which runs `dist/` as built by `pnpm run bundle:e2e`; no VSIX is involved. Right after that build, CI writes `out/e2e-build.json` with `node scripts/e2eBuildStamp.mjs write`: the commit, the `package.json` version, the run, and a SHA-256 digest of every file in `dist/`. The step summary on the run page shows it as one line ("Bundle under test: GitLens <version> @ <commit>, dist/ <n> files, sha256 <digest>"). With `GL_E2E_BUILD_STAMP` set to that file, the global setup checks it before any test and fails the run, naming each difference, if the stamp comes from another run, `HEAD` or the version moved since the build, or `dist/` changed. Separately, every worker checks that the GitLens the editor activated is the one in this checkout, so an installed or built-in GitLens can't stand in for the build under test. A local run without `GL_E2E_BUILD_STAMP` skips the stamp check; to use it, run `node scripts/e2eBuildStamp.mjs write` after `pnpm run bundle:e2e` and set `GL_E2E_BUILD_STAMP` to `out/e2e-build.json`.
+
+### E2E results in TestQuality
+
+On `main`, a run of `ci.yml` started by hand or by the nightly schedule also sends its results to TestQuality: the `e2e-testquality` job starts after the regular E2E jobs, whether they passed or not, and creates one TestQuality run per editor. It never runs for pull requests, other branches or forks, and it cannot fail the workflow run. An editor whose E2E job broke before writing a report gets a warning and no TestQuality run. The signed-in and web jobs are not sent.
+
+- **Test identity**: the spec file, without `.test.ts`, and the title (`describe › title`). Each spec file is a folder inside the E2E folder. They are the same for every editor and OS, so the editor and OS are only in the run name: `E2E vscode linux dispatch #<run>.<attempt> main@<commit>` (`nightly` instead of `dispatch` for a scheduled run). Renaming or moving a test starts a new history for it. Two tests with one key in a report are an error, and that editor's results are not sent.
+- **What is sent**: test names as written, durations, outcomes and skip reasons (paths, e-mail addresses and credentials masked, but only in the forms `cleanReason` recognizes — keep them out of skip reasons). Error text, output and attachments never leave the workflow run; a failed test carries a fixed phrase and a link to the run.
+- **Flaky tests and known bugs** count as passed there, because JUnit has no outcome for them. The report marks them with a `flaky` or `known-bug` property, but TestQuality does not keep it: the run's summary page is the source for both.
+- **Settings** (repository level): the secret `TESTQUALITY_API_KEY` and the variables `TESTQUALITY_API_BASE_URL`, `TESTQUALITY_PROJECT_ID`, `TESTQUALITY_PLAN_ID_E2E`, `TESTQUALITY_FOLDER_ID_E2E` (the folder that holds the E2E tests, apart from the manual ones) and, for the link to the run, `TESTQUALITY_WEB_BASE_URL`. Without a required one the job warns and sends nothing. The job's condition does not protect the secret: a workflow changed on a branch can read any repository secret.
+- **When sending fails**: the job stays green, with a warning on the run page and a line in its summary. TestQuality can take a minute to answer; the script waits up to 4 minutes per editor. After a timeout, a dropped connection or a 5xx answer the TestQuality run may still exist, so the script never retries. Look for the run name in TestQuality first. If it is not there, you can re-run only this job, but it sends every editor again under the next attempt number: the runs TestQuality had already accepted appear twice, so delete the extra ones there by hand. If the reports can't be downloaded, nothing is sent and the job itself fails, but the workflow run does not. "Re-run failed jobs" sends only the editors that were tested again; the summary lists the others. If the E2E jobs ran again but left no report at all, nothing is sent: the `e2e-attempt` job records which attempt tested, so earlier results are not sent as new.
+
+To see what would be sent, without a key or the network, put `junit.xml` and `summary.json` into `out/e2e-testquality/<editor>-<OS>-<attempt>/` (for example `vscode-Linux-1`) and run `node scripts/e2eTestQuality.mjs out/e2e-testquality --dry-run`.
 
 ## Before Running Tests
 
